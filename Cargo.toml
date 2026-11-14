@@ -1,0 +1,22 @@
+[package]
+name = "netguard"
+version = "0.1.0"
+edition = "2024"
+description = "Outbound traffic monitor: flags connections by rule, optional blocking, local analytics dashboard"
+
+[dependencies]
+netstat2 = "0.11.2"
+rusqlite = { version = "0.42.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+socket2 = { version = "0.6", features = ["all"] }
+sysinfo = { version = "0.40.3", default-features = false, features = ["system", "network"] }
+tiny_http = { version = "0.12.0", features = ["ssl-rustls"] }
+rcgen = "0.13"
+time = "0.3"
+toml = "1.2.1"
+winreg = "0.56.0"
+
+[profile.release]
+opt-level = 2
+strip = true
