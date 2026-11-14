@@ -1,0 +1,5 @@
+/target
+netguard.db*
+# https certificate and private key, generated per machine
+netguard-*.crt
+netguard-*.key
