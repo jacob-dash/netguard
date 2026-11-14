@@ -1,0 +1,123 @@
+# netguard configuration. Edits are picked up live (no restart needed),
+# except [settings].listen and [settings].database.
+
+[settings]
+listen = "127.0.0.1:7878"     # dashboard address; keep it on loopback
+database = "netguard.db"
+poll_ms = 1000                # how often the connection table is sampled
+retention_days = 14           # history kept in the database
+alert_cooldown_secs = 600     # repeat hits of the same alert within this window are counted, not re-raised
+open_window = true            # open the dashboard as an app window on start (not when run as Administrator: use "netguard open")
+hostname = "firewall"         # the dashboard is also served at https://<hostname>/ ; "" turns that off. First run as Administrator sets it up
+https_listen = "127.0.0.3:443"  # loopback address for https; plain http on port 80 of the same address redirects to it
+
+[detect]
+# Built-in detectors. On a fresh database the first two minutes are a silent
+# learning period for new_process and new_listener.
+new_process = true    # first time a program ever makes an internet connection
+new_listener = true   # first time a program opens a port other machines can connect to
+unsigned = true       # program talking to the internet has no valid code signature
+beaconing = true      # program reconnects to the same address on a fixed timer (remote-control check-ins)
+autostart = true      # something new was set to run by itself (Run keys, Startup folder, Winlogon, scheduled tasks, services)
+defender = true       # Microsoft Defender real-time protection was switched off, or an exclusion was added
+system = true         # Firewall or UAC switched off, Remote Desktop switched on, proxy or hosts file changed, debugger hijack
+
+[intel]
+# Known command-and-control addresses. Any connection to or from one is a high-severity alert.
+# Each source is plain text: one IP or CIDR per line, # for comments. URLs are downloaded with curl.
+urls = ["https://feodotracker.abuse.ch/downloads/ipblocklist.txt"]
+files = []            # local lists, e.g. ["my-blocklist.txt"]
+refresh_hours = 24
+
+# ---------------------------------------------------------------------------
+# Rules apply to OUTBOUND TCP connections. Every condition given must match.
+#
+#   name      unique id shown in alerts
+#   severity  "low" | "medium" | "high"
+#   action    "flag" (alert only) | "block" (alert + add a Windows Firewall
+#             outbound block for that program -> that remote IP; needs netguard
+#             to run as Administrator; undo with `netguard unblock`)
+#   process   program name glob, or a list of them      e.g. "chrome.exe", ["ws*.exe"]
+#   path      full executable path glob (use 'single quotes' for backslashes)
+#   ports     remote ports
+#   remote    remote IPs or CIDR ranges                 e.g. ["203.0.113.0/24"]
+#   scope     "public" | "private" | "any" (default)
+# ---------------------------------------------------------------------------
+
+[[rule]]
+name = "telnet-out"
+description = "Cleartext Telnet to the internet"
+severity = "high"
+ports = [23]
+scope = "public"
+
+[[rule]]
+name = "smb-to-internet"
+description = "SMB/NetBIOS leaving the local network (credential leak risk)"
+severity = "high"
+ports = [139, 445]
+scope = "public"
+
+[[rule]]
+name = "lolbin-network"
+description = "Windows built-in tool that rarely needs internet access is calling out"
+severity = "high"
+process = ["mshta.exe", "regsvr32.exe", "rundll32.exe", "wscript.exe", "cscript.exe", "certutil.exe", "bitsadmin.exe"]
+scope = "public"
+
+[[rule]]
+name = "run-from-temp"
+description = "Program running out of a Temp folder is talking to the internet"
+severity = "medium"
+path = '*\AppData\Local\Temp\*'
+scope = "public"
+
+[[rule]]
+name = "rat-default-ports"
+description = "Default port of a common remote-access trojan (njRAT, AsyncRAT, Quasar, DarkComet, Remcos, NanoCore, XWorm, NetWire, Poison Ivy)"
+severity = "high"
+ports = [1177, 1604, 2404, 3360, 3460, 4782, 5552, 6606, 7707, 8808, 54984]
+scope = "public"
+
+[[rule]]
+name = "backdoor-ports"
+description = "Port commonly used by remote shells and backdoors"
+severity = "medium"
+ports = [1337, 4444, 5555, 31337]
+
+[[rule]]
+name = "irc"
+description = "IRC traffic (legitimate chat, but also classic botnet control)"
+severity = "medium"
+ports = [6667, 6697]
+scope = "public"
+
+[[rule]]
+name = "tor"
+description = "Default Tor relay / SOCKS ports"
+severity = "medium"
+ports = [9001, 9030, 9050, 9150]
+
+[[rule]]
+name = "rdp-out"
+description = "Remote Desktop to an internet host"
+severity = "low"
+ports = [3389]
+scope = "public"
+
+[[rule]]
+name = "powershell-out"
+description = "PowerShell making an internet connection"
+severity = "low"
+process = ["powershell.exe", "pwsh.exe"]
+scope = "public"
+
+# Example block rule (disabled). Remove `enabled = false` to activate.
+[[rule]]
+name = "example-block"
+description = "Example: stop one program from reaching one address range"
+enabled = false
+severity = "high"
+action = "block"
+process = "example.exe"
+remote = ["203.0.113.0/24"]
