@@ -9,6 +9,7 @@ pub struct Config {
     pub settings: Settings,
     pub detect: Detect,
     pub intel: Intel,
+    pub repositories: Repositories,
     #[serde(rename = "rule")]
     pub rules: Vec<RuleDef>,
 }
@@ -73,6 +74,18 @@ impl Default for Intel {
     fn default() -> Self {
         Intel { urls: Vec::new(), files: Vec::new(), refresh_hours: 24 }
     }
+}
+
+/// Private, read-only GitHub dependency checking; credentials stay in GitHub CLI.
+#[derive(Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct Repositories {
+    pub enabled: bool,
+    pub refresh_hours: u32,
+}
+
+impl Default for Repositories {
+    fn default() -> Self { Self { enabled: false, refresh_hours: 6 } }
 }
 
 #[derive(Deserialize, Clone)]

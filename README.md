@@ -13,7 +13,8 @@ require Administrator privileges. `netguard help` lists management commands.
 
 ## Threat Analysis
 
-The **Threat Analysis** dashboard tab indexes public vulnerability information:
+The **Threat Analysis** dashboard tab shows private repository dependency findings
+first, followed by a collapsible public advisory feed:
 
 - **CISA KEV:** the full Known Exploited Vulnerabilities catalog, including
   exploitation evidence and required actions.
@@ -34,12 +35,67 @@ exploitation are separate signals. CISA dates represent catalog additions, not
 original disclosure dates. GitHub's feed is a rolling window, not a complete
 historical mirror. Withdrawn GitHub entries are omitted when encountered.
 
-This reader does **not** scan repositories or establish whether an advisory affects
-local software. No repository names, paths, package inventory, traffic history, or
-credentials are sent to feed providers. Public feed requests still reveal the
+The public feed alone does not establish whether an advisory affects local software.
+Its downloads contain no repository names, paths, package inventory, traffic history,
+or credentials. Public feed requests still reveal the
 usual network metadata, such as the requesting IP address, to those providers.
 External advisory links open only when selected. Feed text is displayed as plain
 text; the dashboard retains its self-contained content security policy.
+
+### Repository dependency findings
+
+Repository checking is opt-in. Install GitHub CLI, sign in with `gh auth login`,
+and add this section to the local `netguard.toml`:
+
+```toml
+[repositories]
+enabled = true
+refresh_hours = 6
+```
+
+Netguard lists the authenticated account's **owned, non-archived, non-disabled**
+repositories, including private repositories, and checks default branches. It uses
+read-only GitHub API calls through the existing CLI sign-in, without storing a token
+or changing repository settings. Repositories accessible only as a collaborator or
+organization member are outside this scope.
+
+When available, open Dependabot alerts provide GitHub's dependency findings. When
+alerts are disabled or unavailable, Netguard reads supported dependency files from
+GitHub and queries [OSV](https://google.github.io/osv.dev/post-v1-querybatch/) for
+exact-version matches. It does not clone repositories, run builds, execute scripts,
+or upload source files. Supported fallback files are `Cargo.lock`, npm
+`package-lock.json` / `npm-shrinkwrap.json` (including nested packages), `uv.lock`,
+`poetry.lock`, `Pipfile.lock`, and exactly pinned `requirements*.txt` entries.
+Local dependencies and recognized custom registries are skipped. Requirements with
+custom indexes or find-links are skipped; ranges are never guessed into versions.
+
+OSV receives package names, ecosystems, and versions, without repository names,
+file paths, source code, GitHub credentials, or traffic history. Public registries
+may also host private packages, so package names should still be treated as metadata
+shared with OSV when this feature is enabled. GitHub receives authenticated requests
+for repository metadata, alerts, and dependency-file blobs. Providers see ordinary
+request network metadata.
+
+Findings show affected package/version, manifest, severity when provided, advisory
+links, and patched releases when available. Aliases deduplicate matching advisories
+within the same manifest/package/version. CISA evidence adds a known-exploitation
+badge. Repository and severity filters run locally; the first 100 matching findings
+are displayed. Use **Check now** for an immediate refresh.
+
+Every repository has a coverage row. Fallback checks are always labeled partial;
+unsupported ecosystems, missing lockfiles, unpinned entries, truncated responses,
+large files, access failures, and timeouts never count as a clean scan. Checks are
+limited to 50 supported files per repository, 5 MB per file, and 5,000 package versions
+per file. OSV pagination beyond a query batch's first page is reported as incomplete.
+Unavailable repositories retain previous findings with their successful-check time.
+Dependency findings do not prove exploitability or replace source-code review.
+
+Private results live in the Git-ignored `netguard-repositories.json` beside the database.
+`GET /api/repository-threats` serves them only under the existing local dashboard's
+host restrictions, without CORS. It is separate from the public `/api/threats`
+snapshot. `POST /api/repository-refresh` uses the dashboard's existing custom-header
+and Origin checks. Disabling repository checks removes results from the API view;
+the local cache remains on disk. Do not publish or export that cache.
 
 ### Future Newsmap / daily brief integration
 
@@ -59,12 +115,10 @@ dates, and consider feed health before treating an absent record as resolved.
 There is no CORS access or automatic Newsmap connection. A future integration can
 read this endpoint locally and produce a daily brief without exporting traffic.
 
-For dependency matching, [OSV](https://google.github.io/osv.dev/data/) offers
-structured package/version data and incremental change lists. It already includes
-GitHub advisories, so combining sources requires alias deduplication.
 [The Hacker News](https://thehackernews.com/) offers optional editorial context;
-its stories are not ingested by this reader. Repository inventory, OSV matching,
-news ingestion, and brief scheduling remain future work.
+its stories are not ingested by this reader. Newsmap wiring, news ingestion,
+and brief scheduling remain future work. Private repository results are not
+automatically sent to Newsmap or included in the public advisory endpoint.
 
 ## Verification
 
