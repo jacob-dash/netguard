@@ -130,6 +130,10 @@ fn handle(shared: &Arc<Shared>, hosts: Option<&[String]>, mut rq: Request) {
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     match (rq.method().clone(), path) {
         (Method::Get, "/") => reply(rq, 200, "text/html; charset=utf-8", DASHBOARD.into()),
+        (Method::Get, "/api/threats") => {
+            let body = shared.threats.read().unwrap().to_string();
+            reply(rq, 200, "application/json", body)
+        }
         (Method::Get, "/api/dashboard") => {
             let window = query.split('&').find_map(|kv| kv.strip_prefix("window=")).unwrap_or("1h");
             match dashboard(shared, window) {
