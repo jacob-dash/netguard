@@ -29,6 +29,12 @@ urls = ["https://feodotracker.abuse.ch/downloads/ipblocklist.txt"]
 files = []            # local lists, e.g. ["my-blocklist.txt"]
 refresh_hours = 24
 
+[repositories]
+# Opt in to read-only checks of owned, non-archived GitHub repositories using gh auth.
+# OSV receives public-registry package names and exact versions, never source files or credentials.
+enabled = false
+refresh_hours = 6
+
 # ---------------------------------------------------------------------------
 # Rules apply to OUTBOUND TCP connections. Every condition given must match.
 #

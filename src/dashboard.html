@@ -275,6 +275,21 @@ a:focus-visible, select:focus-visible { outline: 2px solid var(--s1); outline-of
 .source-guide { border-top: 1px solid var(--grid); margin-top: 20px; padding-top: 16px; }
 .source-guide h3 { font-size: 12px; margin: 0 0 6px; }
 .source-guide p { font-size: 12px; color: var(--muted); line-height: 1.6; }
+.repo-heading { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; flex-wrap: wrap; }
+.repo-heading h3 { font-size: 15px; margin: 0; }
+.repo-heading .btn { margin-left: auto; }
+.repo-coverage { display: grid; gap: 6px; margin: 12px 0 20px; }
+.repo-row { border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; background: var(--page); font-size: 12px; }
+.repo-row summary { cursor: pointer; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.repo-row .tag { margin-left: auto; }
+.repo-row p { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; margin: 8px 0 0; }
+.repo-row.unavailable, .repo-row.uncovered { border-color: var(--warn-wash); }
+.repo-row a { color: var(--s1); }
+.public-feed-view { border-top: 1px solid var(--grid); padding-top: 16px; margin-top: 22px; }
+.public-feed-view > summary { cursor: pointer; color: var(--ink2); font-weight: 600; margin-bottom: 16px; }
+.repo-notice { color: var(--warning); font-size: 12px; margin: 10px 0; }
+.repo-coverage-summary { margin: 14px 0; border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+.repo-coverage-summary > summary { cursor: pointer; color: var(--ink2); font-size: 12px; font-weight: 600; }
 @media (max-width: 600px) {
   .top { flex-wrap: wrap; } .top > .spacer { display: none; }
   .threat-workspace { padding: 12px; } .threat-hero { flex-direction: column; }
@@ -689,23 +704,25 @@ function renderThreats() {
     [search, source, exploited].forEach(e => e.addEventListener(e === search ? 'input' : 'change', renderThreatList));
     body.replaceChildren(h('section', {class: 'threat-workspace'},
       h('div', {class: 'threat-hero'}, h('div', null,
-        h('div', {class: 'eyebrow', text: 'Public vulnerability intelligence'}),
+        h('div', {class: 'eyebrow', text: 'Repository security & vulnerability intelligence'}),
         h('h2', {text: 'Threat Analysis'}),
-        h('p', {class: 'threat-copy', text: 'Track disclosures and known exploitation in one place. These are public advisories; your repositories and installed software have not been matched.'})),
-        h('span', {class: 'tag', text: 'Hourly refresh'})),
+        h('p', {class: 'threat-copy', text: 'See dependency vulnerabilities affecting your GitHub repositories, with evidence, available fixes, and explicit coverage gaps. General security news stays below.'})),
+        h('span', {class: 'tag', text: 'Read-only checks'})),
+      h('section', {id: 'repository-area', 'aria-label': 'Your repository security'}),
+      h('details', {class: 'public-feed-view'}, h('summary', {text: 'Public advisory feed · hourly updates'}),
       h('div', {class: 'threat-metrics', id: 'threat-metrics'}),
       h('div', {class: 'feed-health', id: 'feed-health'}),
       h('div', {class: 'notice', id: 'threat-error', role: 'status', hidden: ''}),
       h('p', {class: 'threat-copy', text: 'Coverage: the full CISA exploitation catalog and up to 100 most recently updated GitHub-reviewed advisories. Sorted by latest update or KEV addition; severity is separate from exploitation evidence.'}),
       h('div', {class: 'threat-controls'}, search, source, h('label', {class: 'check'}, exploited, 'Known exploited only')),
       h('p', {class: 'sub', id: 'threat-results', 'aria-live': 'polite'}),
-      h('div', {class: 'threat-list', id: 'threat-list'}),
+      h('div', {class: 'threat-list', id: 'threat-list'})),
       h('div', {class: 'source-guide'},
         h('h3', {text: 'Sources & next connections'}),
-        h('p', null, externalLink('https://google.github.io/osv.dev/data/', 'OSV'), ' · Package and affected-version data for future dependency matching. OSV already includes GitHub advisories; deduplicate aliases when combining them.'),
+        h('p', null, externalLink('https://google.github.io/osv.dev/data/', 'OSV'), ' · Exact-version checks for supported dependency files when GitHub Dependabot alerts are unavailable. Matching advisories are deduplicated by their aliases.'),
         h('p', null, externalLink('https://github.com/cisagov/kev-data', 'CISA KEV'), ' · Evidence of exploitation in the wild. ', externalLink('https://github.com/advisories', 'GitHub Advisories'), ' · Package ranges and patches. ', externalLink('https://thehackernews.com/', 'The Hacker News'), ' · Optional news context; not indexed here.'),
-        h('p', {text: 'Newsmap and daily briefs: ready for a future connection using public advisory data. Integration is not connected yet. Repository matching would require a separate local inventory of active, non-archived projects.'}),
-        h('p', {text: 'Feed requests contain no repository names, paths, dependency inventory, traffic history, or credentials. Following an advisory link opens its public source in a new tab.'})))
+        h('p', {text: 'Newsmap and daily briefs: public advisory data is ready for a future connection. Private repository results stay separate and are not included in the public feed snapshot.'}),
+        h('p', {text: 'Repository checks use your existing GitHub CLI sign-in. OSV receives package names and exact versions, never repository names, source files, traffic history, or credentials. No repository code or build scripts are executed.'})))
     );
   }
   const feeds = threatData?.feeds || [], entries = threatData?.advisories || [];
@@ -723,6 +740,7 @@ function renderThreats() {
     $('threat-error').hidden = !errors.length; $('threat-error').textContent = errors.join(' ');
   }
   renderThreatList();
+  renderRepositories();
   threatTick();
 }
 function renderThreatList() {
@@ -748,6 +766,92 @@ function renderThreatList() {
       h('details', null, h('summary', {text: 'Details & suggested action'}), h('p', {text: a.description}), h('p', {text: a.action}),
         h('p', {class: 'sub', text: 'Aliases: ' + a.aliases.join(', ') + ' · Repository exposure: not assessed'})));
   }) : [h('div', {class: 'empty', text: !threatData ? (threatError || 'Loading public advisory feeds…') : !threatData.advisories?.length ? 'No advisories loaded yet. Feed status above shows whether the first refresh is pending or failed.' : 'No advisories match these filters.'})]));
+}
+
+let repositoryData = null, repositoryError = '', repositoryLoading = false, repositoryFetched = 0;
+async function repositoryTick() {
+  if (tab !== 'threats' || repositoryLoading || Date.now() - repositoryFetched < 10000) return;
+  repositoryLoading = true;
+  try {
+    const r = await fetch('/api/repository-threats', {signal: AbortSignal.timeout(15000)});
+    if (!r.ok) throw new Error('Repository reader unavailable');
+    repositoryData = await r.json(); repositoryError = '';
+  } catch { repositoryError = 'Cannot reach the repository reader. Any previous results below may be stale.'; }
+  finally { repositoryLoading = false; repositoryFetched = Date.now(); if (tab === 'threats') renderRepositories(); }
+}
+function repositoryLink(name, label) {
+  return /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(name)
+    ? externalLink('https://github.com/' + name, label || name) : h('span', {text: label || name});
+}
+function renderRepositories() {
+  const area = $('repository-area'); if (!area) return;
+  if (!$('repo-findings')) {
+    const search = h('input', {id: 'repo-search', type: 'search', placeholder: 'Search repository, package, CVE…', 'aria-label': 'Search repository findings'});
+    const filter = h('select', {id: 'repo-filter', 'aria-label': 'Filter repository'}, h('option', {value: '', text: 'All repositories'}));
+    const severity = h('select', {id: 'repo-severity', 'aria-label': 'Filter finding severity'},
+      ...[['', 'All severities'], ['critical', 'Critical'], ['high', 'High'], ['medium', 'Medium'], ['low', 'Low'], ['unknown', 'Unrated']].map(([value,text]) => h('option',{value,text})));
+    [search, filter, severity].forEach(e => e.addEventListener(e === search ? 'input' : 'change', renderRepositoryResults));
+    area.replaceChildren(
+      h('div', {class: 'repo-heading'}, h('h3', {text: 'Your repositories'}), h('span', {class: 'sub', text: 'owned · non-archived · default branches'}),
+        h('button', {id:'repo-refresh',class:'btn',text:'Check now',on:{click:async () => {
+          const b=$('repo-refresh'); b.disabled=true; b.textContent='Requesting…';
+          await post('/api/repository-refresh',{}); repositoryFetched=0; await repositoryTick();
+        }}})),
+      h('div',{class:'threat-metrics',id:'repo-metrics'}),
+      h('p',{class:'sub',id:'repo-progress','aria-live':'polite'}),
+      h('p',{class:'repo-notice',id:'repo-error',role:'status'}),
+      h('details',{class:'repo-coverage-summary'},h('summary',{id:'repo-coverage-title',text:'Repository coverage & gaps'}),
+        h('div',{class:'repo-coverage',id:'repo-coverage'})),
+      h('div',{class:'threat-controls'},search,filter,severity),
+      h('div',{class:'repo-heading'},h('h3',{text:'Dependency findings'}),h('span',{class:'sub',id:'repo-count'})),
+      h('div',{class:'threat-list',id:'repo-findings'})
+    );
+    delete cache['repo-meta']; delete cache['repo-results'];
+  }
+  const d = repositoryData, repos = d?.repositories || [];
+  const findings = repos.flatMap(r => r.findings.map(f => ({...f,repo:r.name,status:r.status,checked:r.checked})));
+  const button = $('repo-refresh'); button.disabled = !d?.enabled || d.running; button.textContent = d?.running ? 'Checking…' : 'Check now';
+  if (changed('repo-meta',[d,repositoryError])) {
+    const metric = (value,text,cls='') => h('div',{class:'threat-metric '+cls},h('strong',{text:value}),h('span',{text}));
+    $('repo-metrics').replaceChildren(metric(d?.total || 0,'repositories in scope'),metric(findings.length,'dependency findings','exploited'),metric(repos.filter(r => r.status !== 'checked').length,'repositories with coverage gaps'));
+    $('repo-progress').textContent = !d ? 'Connecting to the repository reader…' : !d.enabled ? 'Repository checks are off. Enable [repositories].enabled in the local netguard.toml and sign in with GitHub CLI.'
+      : d.running ? `Checking ${d.scanned} / ${d.total || '…'} repositories. Results update as each repository completes.`
+      : d.completed ? `Last scan completed ${new Date(d.completed*1000).toLocaleString()}. Read-only checks refresh every ${(d.refresh_seconds || 21600)/3600} hours, or use Check now.` : 'Waiting for the first repository scan.';
+    $('repo-error').textContent = [repositoryError,d?.error].filter(Boolean).join(' ');
+    $('repo-coverage-title').textContent = `Repository coverage · ${repos.length} repositories · ${repos.filter(r=>r.status!=='checked').length} with gaps`;
+    const selected = $('repo-filter').value;
+    $('repo-filter').replaceChildren(h('option',{value:'',text:'All repositories'}),...repos.map(r=>h('option',{value:r.name,text:r.name})));
+    $('repo-filter').value = repos.some(r=>r.name === selected) ? selected : '';
+    const opened = new Set([...$('repo-coverage').querySelectorAll('details[open]')].map(e=>e.dataset.repo));
+    $('repo-coverage').replaceChildren(...repos.map(r => {
+      const label = {checked:'Dependabot checked',partial:'Partial coverage',uncovered:'Not covered',unavailable:'Check failed'}[r.status] || 'Pending';
+      const el = h('details',{class:'repo-row '+r.status,'data-repo':r.name},
+        h('summary',null,h('strong',{text:r.name}),h('span',{class:'sub',text:r.private?'Private':'Public'}),h('span',{class:'tag',text:`${r.findings.length} findings · ${label}`})),
+        h('p',null,repositoryLink(r.name,'Open repository'),` · ${r.files} supported files · ${r.packages} pinned package versions · last successful check: ${r.checked ? new Date(r.checked*1000).toLocaleString():'not yet'}`),
+        ...r.notes.map(note=>h('p',{text:note})),
+        r.tree ? h('p',{text:'Dependency tree snapshot: '+r.tree}) : null);
+      el.open=opened.has(r.name); return el;
+    }));
+  }
+  renderRepositoryResults(); repositoryTick();
+}
+function renderRepositoryResults() {
+  if (!$('repo-findings')) return;
+  const d=repositoryData, repos=d?.repositories || [], query=$('repo-search').value.trim().toLowerCase(), filter=$('repo-filter').value, severity=$('repo-severity').value;
+  if (!changed('repo-results',[d,repositoryError,query,filter,severity])) return;
+  const rank={critical:0,high:1,medium:2,low:3,unknown:4};
+  const findings=repos.flatMap(r=>r.findings.map(f=>({...f,repo:r.name,status:r.status,checked:r.checked}))).filter(f=>(!filter || f.repo===filter) && (!severity || f.severity===severity)
+    && [f.repo,f.package,f.version,f.title,f.id,...f.aliases,f.manifest].join(' ').toLowerCase().includes(query))
+    .sort((a,b)=>Number(b.exploited)-Number(a.exploited) || (rank[a.severity]??4)-(rank[b.severity]??4) || a.repo.localeCompare(b.repo));
+  $('repo-count').textContent=`${findings.length} matching findings${findings.length>100?' · first 100 shown; narrow the search':''}`;
+  $('repo-findings').replaceChildren(...(findings.length ? findings.slice(0,100).map(f=>h('article',{class:'advisory'+(f.exploited?' known':'')},
+    h('div',{class:'meta'},repositoryLink(f.repo),h('span',{class:'tag',text:f.id}),h('span',{class:'severity '+(['critical','high','medium','low'].includes(f.severity)?f.severity:'unknown'),text:f.severity==='unknown'?'Severity not provided':f.severity}),f.exploited?h('span',{class:'pri now',text:'Known exploited'}):null),
+    h('h3',{text:f.title || 'Vulnerability in '+f.package}),h('p',{class:'package',text:f.package+' · '+f.version+' · '+f.manifest}),
+    h('p',{text:f.fixed.length?'Patched releases: '+f.fixed.join(', ')+'. Check the advisory for the correct release line.':'No patched version listed; review the advisory for mitigation.'}),
+    h('div',{class:'meta'},h('span',{text:f.source}),externalLink('https://osv.dev/vulnerability/'+encodeURIComponent(f.id),'View advisory'),
+      f.alert_number && /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(f.repo) ? externalLink('https://github.com/'+f.repo+'/security/dependabot/'+Number(f.alert_number),'GitHub alert'):null),
+    f.status==='unavailable'?h('p',{class:'repo-notice',text:'Retained from the last successful check; latest repository scan failed.'}):null
+  )) : [h('div',{class:'empty',text:!d?'Loading repository results…':!d.enabled?'Enable repository checks to see dependency findings here.':query||filter||severity?'No findings match these filters.':d.running?'Checking repositories. Findings will appear as checks complete.':d.error?'No current results available. Resolve the scan error above and check again.':'No dependency findings in the checked data. Review coverage gaps below; this does not establish that every repository is secure.'})]));
 }
 
 function renderTab() {

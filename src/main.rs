@@ -8,6 +8,7 @@ mod intel;
 mod monitor;
 mod names;
 mod rules;
+mod repositories;
 mod sigs;
 mod store;
 mod tls;
@@ -36,6 +37,8 @@ pub struct Shared {
     pub sig_tx: Mutex<mpsc::Sender<sigs::SigReq>>,
     pub intel: RwLock<intel::Intel>,
     pub threats: RwLock<serde_json::Value>,
+    pub repositories: RwLock<repositories::Scan>,
+    pub repository_refresh: std::sync::atomic::AtomicBool,
     pub names: RwLock<names::Names>,
     /// Live packet capture; off until started from the dashboard.
     pub capture: capture::Capture,
@@ -136,6 +139,8 @@ fn run(cfg_path: PathBuf) -> Result<(), String> {
         sig_tx: Mutex::new(sig_tx),
         intel: RwLock::new(intel::Intel::default()),
         threats: RwLock::new(threats::Threats::default().snapshot()),
+        repositories: RwLock::new(repositories::Scan::default()),
+        repository_refresh: std::sync::atomic::AtomicBool::new(false),
         names: RwLock::new(names::Names::default()),
         capture: capture::Capture::default(),
     });
@@ -147,6 +152,7 @@ fn run(cfg_path: PathBuf) -> Result<(), String> {
     sigs::start(shared.clone(), sig_rx);
     intel::start(shared.clone());
     threats::start(shared.clone(), data_dir(&cfg.settings.database).join("netguard-threats.json"));
+    repositories::start(shared.clone(), data_dir(&cfg.settings.database).join("netguard-repositories.json"));
     host::start(shared.clone());
     names::start(shared.clone());
 

@@ -134,6 +134,13 @@ fn handle(shared: &Arc<Shared>, hosts: Option<&[String]>, mut rq: Request) {
             let body = shared.threats.read().unwrap().to_string();
             reply(rq, 200, "application/json", body)
         }
+        (Method::Get, "/api/repository-threats") => {
+            let repositories = shared.repositories.read().unwrap().clone();
+            let public = shared.threats.read().unwrap();
+            let body = repositories.snapshot(&public).to_string();
+            drop(public);
+            reply(rq, 200, "application/json", body)
+        }
         (Method::Get, "/api/dashboard") => {
             let window = query.split('&').find_map(|kv| kv.strip_prefix("window=")).unwrap_or("1h");
             match dashboard(shared, window) {
@@ -162,7 +169,7 @@ fn handle(shared: &Arc<Shared>, hosts: Option<&[String]>, mut rq: Request) {
             drop(names);
             reply_with(rq, 200, "application/vnd.tcpdump.pcap", file, Some("netguard-capture.pcap"))
         }
-        (Method::Post, "/api/ack" | "/api/trust" | "/api/untrust" | "/api/capture" | "/api/block" | "/api/unblock") => {
+        (Method::Post, "/api/ack" | "/api/trust" | "/api/untrust" | "/api/capture" | "/api/block" | "/api/unblock" | "/api/repository-refresh") => {
             // Changes are only accepted from the dashboard itself: a custom header no other
             // website can attach, and an Origin (when the browser sends one) that is ours.
             let own_origin = header(&rq, "Origin").is_none_or(|o| hosts.is_none_or(|h| h.iter().any(|h| o == format!("http://{h}") || o == format!("https://{h}"))));
@@ -188,6 +195,11 @@ fn handle(shared: &Arc<Shared>, hosts: Option<&[String]>, mut rq: Request) {
 
 fn change(shared: &Arc<Shared>, path: &str, body: &Value) -> Result<(), String> {
     match path {
+        "/api/repository-refresh" => {
+            if !shared.cfg.read().unwrap().repositories.enabled { return Err("Repository checking is disabled in netguard.toml".into()); }
+            shared.repository_refresh.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
         "/api/ack" => {
             let ids: Vec<i64> = body["ids"].as_array().ok_or("ids missing")?.iter().filter_map(Value::as_i64).collect();
             shared.db.lock().unwrap().ack(&ids).map_err(|e| e.to_string())
