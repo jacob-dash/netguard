@@ -238,6 +238,53 @@ a.btn { text-decoration: none; display: inline-block; } .btn.danger { color: var
   .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } .verdict { grid-column: 1 / -1; }
   .checks { flex-wrap: wrap; } .main { grid-template-columns: minmax(0, 1fr); } .panel { height: 520px; } .tops { height: 300px; flex: none; }
 }
+/* threat workspace */
+.tabs { flex-wrap: wrap; row-gap: 5px; }
+.tabs .tools { margin-left: auto; flex-wrap: wrap; }
+.tab { white-space: nowrap; }
+a:focus-visible, select:focus-visible { outline: 2px solid var(--s1); outline-offset: 3px; }
+.threat-workspace { padding: 20px; }
+.threat-hero { display: flex; justify-content: space-between; gap: 16px; align-items: start; margin-bottom: 18px; }
+.eyebrow { color: var(--s1); text-transform: uppercase; letter-spacing: .12em; font-size: 10px; font-weight: 700; margin-bottom: 6px; }
+.threat-hero h2 { font-size: 24px; letter-spacing: -.04em; }
+.threat-copy { color: var(--ink2); font-size: 12px; line-height: 1.65; max-width: 640px; margin: 6px 0 0; }
+.threat-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+.threat-metric { padding: 12px 14px; background: var(--page); border: 1px solid var(--border); border-radius: 10px; }
+.threat-metric strong { display: block; font-size: 24px; letter-spacing: -.03em; font-weight: 600; }
+.threat-metric span { color: var(--muted); font-size: 11px; }
+.threat-metric.exploited strong { color: var(--crit-ink); }
+.feed-health { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.feed-health span { background: var(--wash); border-radius: 6px; padding: 5px 8px; color: var(--ink2); font-size: 11px; }
+.feed-health .stale { color: var(--warning); }
+.threat-controls { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 10px; align-items: center; }
+.threat-controls input[type=search] { flex: 1; min-width: 160px; padding: 7px 10px; }
+.threat-controls select { font: inherit; font-size: 12px; color: var(--ink2); background: var(--page); border: 1px solid var(--border); border-radius: 7px; padding: 7px; }
+.threat-list { display: grid; gap: 10px; }
+.advisory { border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: var(--page); }
+.advisory.known { border-left: 3px solid var(--critical); }
+.advisory .meta { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+.advisory h3 { font-size: 14px; line-height: 1.5; margin: 8px 0 5px; font-weight: 600; }
+.advisory a, .source-guide a { color: var(--s1); text-decoration: none; }
+.advisory a:hover, .source-guide a:hover { text-decoration: underline; }
+.advisory p { margin: 6px 0; color: var(--ink2); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.advisory .package { font: 11px/1.6 ui-monospace, Consolas, monospace; color: var(--muted); }
+.advisory details { color: var(--muted); font-size: 12px; margin-top: 8px; }
+.advisory summary { cursor: pointer; }
+.severity { text-transform: capitalize; }
+.severity.critical, .severity.high { color: var(--crit-ink); }
+.source-guide { border-top: 1px solid var(--grid); margin-top: 20px; padding-top: 16px; }
+.source-guide h3 { font-size: 12px; margin: 0 0 6px; }
+.source-guide p { font-size: 12px; color: var(--muted); line-height: 1.6; }
+@media (max-width: 600px) {
+  .top { flex-wrap: wrap; } .top > .spacer { display: none; }
+  .threat-workspace { padding: 12px; } .threat-hero { flex-direction: column; }
+  .threat-metrics { gap: 6px; } .threat-metric { padding: 10px; }
+  .tabs { padding: 5px; } .tab { padding: 6px; font-size: 11.5px; }
+  .tools input[type=search] { width: 150px; }
+  .right .head { flex-wrap: wrap; white-space: normal; }
+  .right .head .spacer { display: none; }
+  .right .legend { margin-left: 0; }
+}
 </style>
 </head>
 <body>
@@ -271,6 +318,7 @@ a.btn { text-decoration: none; display: inline-block; } .btn.danger { color: var
         <button class="tab" role="tab" data-tab="conns">Connections <span class="n" id="n-conns">0</span></button>
         <button class="tab" role="tab" data-tab="packets">Packets <span class="n hot" id="n-packets" title="Capturing now" hidden>on</span></button>
         <button class="tab" role="tab" data-tab="rules">Firewall <span class="n" id="n-blocks" hidden>0</span></button>
+        <button class="tab" role="tab" data-tab="threats">Threat Analysis</button>
         <span class="spacer"></span>
         <div class="tools" id="tools-review"><button class="btn" id="ack-all">Mark all reviewed</button></div>
         <div class="tools" id="tools-conns" hidden>
@@ -616,6 +664,92 @@ function alertItem(a) {
   return el;
 }
 
+/* Public feed reader. All remote text is rendered as text, never HTML. */
+let threatData = null, threatError = '', threatLoading = false, threatFetched = 0;
+function externalLink(url, text) {
+  return h('a', {href: url, text, target: '_blank', rel: 'noopener noreferrer'});
+}
+async function threatTick() {
+  if (tab !== 'threats' || threatLoading || Date.now() - threatFetched < 60000) return;
+  threatLoading = true;
+  try {
+    const r = await fetch('/api/threats');
+    if (!r.ok) throw new Error('Could not load public advisories');
+    threatData = await r.json(); threatError = '';
+  } catch { threatError = 'Cannot reach the advisory reader. Previously loaded results remain below.'; }
+  finally { threatLoading = false; threatFetched = Date.now(); if (tab === 'threats') renderThreats(); }
+}
+function renderThreats() {
+  const body = $('body');
+  if (!$('threat-list')) {
+    const search = h('input', {id: 'threat-search', type: 'search', placeholder: 'Search CVE, package, product…', 'aria-label': 'Search public advisories'});
+    const source = h('select', {id: 'threat-source', 'aria-label': 'Advisory source'},
+      ...[['all', 'All sources'], ['CISA KEV', 'CISA · exploited'], ['GitHub Advisories', 'GitHub · packages']].map(([value, text]) => h('option', {value, text})));
+    const exploited = h('input', {id: 'threat-exploited', type: 'checkbox'});
+    [search, source, exploited].forEach(e => e.addEventListener(e === search ? 'input' : 'change', renderThreatList));
+    body.replaceChildren(h('section', {class: 'threat-workspace'},
+      h('div', {class: 'threat-hero'}, h('div', null,
+        h('div', {class: 'eyebrow', text: 'Public vulnerability intelligence'}),
+        h('h2', {text: 'Threat Analysis'}),
+        h('p', {class: 'threat-copy', text: 'Track disclosures and known exploitation in one place. These are public advisories; your repositories and installed software have not been matched.'})),
+        h('span', {class: 'tag', text: 'Hourly refresh'})),
+      h('div', {class: 'threat-metrics', id: 'threat-metrics'}),
+      h('div', {class: 'feed-health', id: 'feed-health'}),
+      h('div', {class: 'notice', id: 'threat-error', role: 'status', hidden: ''}),
+      h('p', {class: 'threat-copy', text: 'Coverage: the full CISA exploitation catalog and up to 100 most recently updated GitHub-reviewed advisories. Sorted by latest update or KEV addition; severity is separate from exploitation evidence.'}),
+      h('div', {class: 'threat-controls'}, search, source, h('label', {class: 'check'}, exploited, 'Known exploited only')),
+      h('p', {class: 'sub', id: 'threat-results', 'aria-live': 'polite'}),
+      h('div', {class: 'threat-list', id: 'threat-list'}),
+      h('div', {class: 'source-guide'},
+        h('h3', {text: 'Sources & next connections'}),
+        h('p', null, externalLink('https://google.github.io/osv.dev/data/', 'OSV'), ' · Package and affected-version data for future dependency matching. OSV already includes GitHub advisories; deduplicate aliases when combining them.'),
+        h('p', null, externalLink('https://github.com/cisagov/kev-data', 'CISA KEV'), ' · Evidence of exploitation in the wild. ', externalLink('https://github.com/advisories', 'GitHub Advisories'), ' · Package ranges and patches. ', externalLink('https://thehackernews.com/', 'The Hacker News'), ' · Optional news context; not indexed here.'),
+        h('p', {text: 'Newsmap and daily briefs: ready for a future connection using public advisory data. Integration is not connected yet. Repository matching would require a separate local inventory of active, non-archived projects.'}),
+        h('p', {text: 'Feed requests contain no repository names, paths, dependency inventory, traffic history, or credentials. Following an advisory link opens its public source in a new tab.'})))
+    );
+  }
+  const feeds = threatData?.feeds || [], entries = threatData?.advisories || [];
+  if (changed('threat-meta', [feeds, threatError, threatData?.cache_error, Math.floor(Date.now() / 60000)])) {
+    const metric = (value, text, cls = '') => h('div', {class: 'threat-metric ' + cls}, h('strong', {text: value}), h('span', {text}));
+    const fresh = feeds.filter(f => f.succeeded && !f.error && Date.now() / 1000 - f.succeeded < 7200).length;
+    $('threat-metrics').replaceChildren(metric(entries.length, 'indexed advisories'), metric(entries.filter(a => a.exploited).length, 'known exploited', 'exploited'), metric(fresh + ' / 2', 'feeds current'));
+    $('feed-health').replaceChildren(...['CISA KEV', 'GitHub Advisories'].map(name => {
+      const f = feeds.find(f => f.name === name);
+      const stale = !f?.succeeded || f.error || Date.now() / 1000 - f.succeeded >= 7200;
+      const last = f?.succeeded ? new Date(f.succeeded * 1000).toLocaleString() : 'awaiting first successful refresh';
+      return h('span', {class: stale ? 'stale' : '', text: `${stale ? '◷' : '●'} ${name} · ${last}`, title: f?.error || 'Last successful refresh'});
+    }));
+    const errors = [threatError, threatData?.cache_error, ...feeds.filter(f => f.error).map(f => `${f.name}: ${f.error}. Retaining the last successful data, if available.`)].filter(Boolean);
+    $('threat-error').hidden = !errors.length; $('threat-error').textContent = errors.join(' ');
+  }
+  renderThreatList();
+  threatTick();
+}
+function renderThreatList() {
+  if (!$('threat-list')) return;
+  const query = $('threat-search').value.trim().toLowerCase(), source = $('threat-source').value, exploited = $('threat-exploited').checked;
+  if (!changed('threat-list', [threatData, query, source, exploited, threatError])) return;
+  const entries = (threatData?.advisories || []).filter(a =>
+    (source === 'all' || a.sources.includes(source)) && (!exploited || a.exploited)
+    && [a.id, ...a.aliases, a.title, a.description, ...a.packages].join(' ').toLowerCase().includes(query));
+  $('threat-results').textContent = `${entries.length} matching advisories · showing ${Math.min(100, entries.length)}${entries.length > 100 ? ' · narrow your search for more' : ''}`;
+  $('threat-list').replaceChildren(...(entries.length ? entries.slice(0, 100).map(a => {
+    // Construct links from validated identifiers instead of trusting feed-provided URLs.
+    const url = /^GHSA-[a-zA-Z0-9-]+$/.test(a.id) ? 'https://github.com/advisories/' + a.id
+      : /^CVE-[0-9-]+$/.test(a.id) ? 'https://www.cve.org/CVERecord?id=' + a.id : null;
+    return h('article', {class: 'advisory' + (a.exploited ? ' known' : '')},
+      h('div', {class: 'meta'}, h('span', {class: 'tag', text: a.id}),
+        h('span', {class: 'severity ' + (['critical', 'high', 'medium', 'low'].includes(a.severity) ? a.severity : 'unknown'), text: a.severity === 'unknown' ? 'Severity not provided' : a.severity}),
+        a.exploited ? h('span', {class: 'pri now', text: 'Known exploited'}) : null),
+      h('h3', null, url ? externalLink(url, a.title || a.id) : a.title || a.id),
+      h('div', {class: 'sub', text: a.sources.join(' + ') + ' · updated / added ' + a.updated.slice(0, 10)}),
+      ...a.packages.slice(0, 4).map(p => h('p', {class: 'package', text: p})),
+      a.packages.length > 4 ? h('p', {class: 'sub', text: `+ ${a.packages.length - 4} more affected packages; see advisory`}) : null,
+      h('details', null, h('summary', {text: 'Details & suggested action'}), h('p', {text: a.description}), h('p', {text: a.action}),
+        h('p', {class: 'sub', text: 'Aliases: ' + a.aliases.join(', ') + ' · Repository exposure: not assessed'})));
+  }) : [h('div', {class: 'empty', text: !threatData ? (threatError || 'Loading public advisory feeds…') : !threatData.advisories?.length ? 'No advisories loaded yet. Feed status above shows whether the first refresh is pending or failed.' : 'No advisories match these filters.'})]));
+}
+
 function renderTab() {
   const d = data, body = $('body');
   for (const b of document.querySelectorAll('.tab')) b.setAttribute('aria-selected', b.dataset.tab === tab);
@@ -644,6 +778,9 @@ function renderTab() {
     renderConns();
   } else if (tab === 'packets') {
     if (changed('body', ['packets'])) packetsSkeleton();
+  } else if (tab === 'threats') {
+    if (changed('body', ['threats'])) { body.replaceChildren(); delete cache['threat-meta']; delete cache['threat-list']; }
+    renderThreats();
   } else if (changed('body', ['rules', d.rules, d.trusted, d.blocks, d.elevated])) {
     const ip = h('input', {type: 'text', placeholder: 'Address to block, e.g. 203.0.113.9', 'aria-label': 'Address to block', spellcheck: 'false'});
     const add = h('button', {class: 'btn', type: 'submit', text: 'Block address'});
@@ -898,9 +1035,9 @@ document.addEventListener('click', ev => { if (popOpen && !ev.target.closest('#p
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') { closePop(); document.querySelector('.menu')?.remove(); if (ev.target.matches('input')) ev.target.blur(); return; }
   if (ev.target.matches('input, textarea') || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  const order = ['review', 'all', 'conns', 'packets', 'rules'];
+  const order = ['review', 'all', 'conns', 'packets', 'rules', 'threats'];
   if (order[+ev.key - 1]) setTab(order[+ev.key - 1]);
-  else if (ev.key === '/') { const box = tab === 'packets' ? $('cap-q') : tab === 'conns' ? $('filter') : null; if (box) { ev.preventDefault(); box.focus(); box.select(); } }
+  else if (ev.key === '/') { const box = tab === 'packets' ? $('cap-q') : tab === 'conns' ? $('filter') : tab === 'threats' ? $('threat-search') : null; if (box) { ev.preventDefault(); box.focus(); box.select(); } }
 });
 document.querySelectorAll('.tab').forEach((b, i) => b.title = `Press ${i + 1}`);
 if (location.protocol === 'https:') { $('where').hidden = false; $('where').title = 'This page is served over an encrypted connection that never leaves this PC'; $('where').append(icon(ICONS.lock), location.host); }
@@ -932,7 +1069,7 @@ async function tick() {
   }
 }
 $('bell').append(icon(ICONS.bell));
-if (!['review', 'all', 'conns', 'packets', 'rules'].includes(tab)) tab = 'review';
+if (!['review', 'all', 'conns', 'packets', 'rules', 'threats'].includes(tab)) tab = 'review';
 setWindow(win); tick(); setInterval(tick, 3000);
 </script>
 </body>

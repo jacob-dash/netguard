@@ -11,6 +11,7 @@ mod rules;
 mod sigs;
 mod store;
 mod tls;
+mod threats;
 mod web;
 
 use std::collections::HashMap;
@@ -34,6 +35,7 @@ pub struct Shared {
     pub sigs: Mutex<HashMap<String, sigs::Sig>>,
     pub sig_tx: Mutex<mpsc::Sender<sigs::SigReq>>,
     pub intel: RwLock<intel::Intel>,
+    pub threats: RwLock<serde_json::Value>,
     pub names: RwLock<names::Names>,
     /// Live packet capture; off until started from the dashboard.
     pub capture: capture::Capture,
@@ -133,6 +135,7 @@ fn run(cfg_path: PathBuf) -> Result<(), String> {
         sigs: Mutex::new(HashMap::new()),
         sig_tx: Mutex::new(sig_tx),
         intel: RwLock::new(intel::Intel::default()),
+        threats: RwLock::new(threats::Threats::default().snapshot()),
         names: RwLock::new(names::Names::default()),
         capture: capture::Capture::default(),
     });
@@ -143,6 +146,7 @@ fn run(cfg_path: PathBuf) -> Result<(), String> {
     let url = https_url.clone().filter(|_| ready).unwrap_or_else(|| plain_url(&cfg.settings.listen));
     sigs::start(shared.clone(), sig_rx);
     intel::start(shared.clone());
+    threats::start(shared.clone(), data_dir(&cfg.settings.database).join("netguard-threats.json"));
     host::start(shared.clone());
     names::start(shared.clone());
 
