@@ -4,3 +4,4 @@ netguard.db*
 netguard-*.crt
 netguard-*.key
 netguard-threats.json*
+netguard-repositories.json*
