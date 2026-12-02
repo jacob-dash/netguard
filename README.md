@@ -7,7 +7,7 @@ repositories. It flags what it finds for you to review. It is not an antivirus a
 does not remove anything; blocking happens only when you ask for it.
 
 > **Built for NewsMap.** Netguard is intended to run as a component of the
-> [NewsMap](https://github.com/ru-dash/NewsMap) app, which keeps it running in the
+> [NewsMap](https://github.com/jacob-dash/NewsMap) app, which keeps it running in the
 > background and shows its open issues in a Firewall panel. It can be run on its own,
 > but it is developed and tested as part of NewsMap rather than as a standalone product.
 
