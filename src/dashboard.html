@@ -334,6 +334,7 @@ a:focus-visible, select:focus-visible { outline: 2px solid var(--s1); outline-of
         <button class="tab" role="tab" data-tab="packets">Packets <span class="n hot" id="n-packets" title="Capturing now" hidden>on</span></button>
         <button class="tab" role="tab" data-tab="rules">Firewall <span class="n" id="n-blocks" hidden>0</span></button>
         <button class="tab" role="tab" data-tab="threats">Threat Analysis</button>
+        <button class="tab" role="tab" data-tab="keys">API keys <span class="n hot" id="n-keys" hidden>0</span></button>
         <span class="spacer"></span>
         <div class="tools" id="tools-review"><button class="btn" id="ack-all">Mark all reviewed</button></div>
         <div class="tools" id="tools-conns" hidden>
@@ -854,6 +855,47 @@ function renderRepositoryResults() {
   )) : [h('div',{class:'empty',text:!d?'Loading repository results…':!d.enabled?'Enable repository checks to see dependency findings here.':query||filter||severity?'No findings match these filters.':d.running?'Checking repositories. Findings will appear as checks complete.':d.error?'No current results available. Resolve the scan error above and check again.':'No dependency findings in the checked data. Review coverage gaps below; this does not establish that every repository is secure.'})]));
 }
 
+/* API key health (keys.rs). Only provider, where a key is used and the verdict ever reach this page. */
+let keyData = null, keyError = '', keyFetched = 0, keyLoading = false;
+const KEY_STATE = {dead: ['high', '▲', 'Refused'], no_credit: ['medium', '▲', 'Out of credit'], unknown: ['low', '●', 'Unclear'], waiting: ['low', '○', 'Not checked yet'], ok: ['low', '✓', 'Working']};
+async function keyTick(force) {
+  if (keyLoading || (!force && Date.now() - keyFetched < (tab === 'keys' ? 5000 : 60000))) return;
+  keyLoading = true;
+  try { const r = await fetch('/api/keys'); if (!r.ok) throw new Error(); keyData = await r.json(); keyError = ''; }
+  catch { keyError = 'Cannot read the key checks right now.'; }
+  finally {
+    keyLoading = false; keyFetched = Date.now();
+    const bad = (keyData?.keys || []).filter(k => k.status === 'dead' || k.status === 'no_credit').length;
+    $('n-keys').hidden = !bad; $('n-keys').textContent = bad;
+    if (tab === 'keys') renderKeys();
+  }
+}
+function renderKeys() {
+  const body = $('body'), d = keyData;
+  if (!changed('body', ['keys', d && {...d, now: 0}, keyError, Math.floor(Date.now() / 60000)])) return;
+  if (!d) { body.replaceChildren(h('div', {class: 'empty', text: keyError || 'Loading key checks…'})); return; }
+  if (!d.enabled) { body.replaceChildren(h('div', {class: 'empty', text: 'Key checks are off. Set [keys] enabled = true in netguard.toml.'})); return; }
+  const order = ['dead', 'no_credit', 'unknown', 'waiting', 'ok'];
+  const keys = [...d.keys].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || a.provider.localeCompare(b.provider));
+  const bad = keys.filter(k => k.status === 'dead' || k.status === 'no_credit').length;
+  const refresh = h('button', {class: 'btn', text: 'Check now', on: {click: async () => { if (await post('/api/keys-refresh', {})) setTimeout(() => keyTick(true), 1500); }}});
+  const when = t => t ? new Date(t * 1000).toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '—';
+  body.replaceChildren(...[
+    h('div', {class: 'sect'}, bad ? `${plural(bad, 'key needs', 'keys need')} replacing ` : 'Every checked key works ', h('span', {class: 'sub', text: `· each key is tried against its own provider's free account endpoint every ${d.refresh_hours} hours, and within a minute of being changed. No AI is involved. Nova tells you in Discord when one stops working.`}), ' ', refresh),
+    keyError ? h('div', {class: 'sub', text: keyError}) : null,
+    keys.length ? table([
+      {name: 'Provider', get: k => k.provider},
+      {name: 'State', get: k => { const [cls, ic, label] = KEY_STATE[k.status] || KEY_STATE.unknown; return h('span', {class: 'sev ' + cls}, h('i', {text: ic}), label); }, title: k => k.detail},
+      {name: 'Used by', cls: 'wrap', get: k => k.used_by.join(', ')},
+      {name: 'Why', cls: 'wrap', get: k => k.detail || (k.status === 'ok' ? '' : '—')},
+      {name: 'Last checked', get: k => when(k.checked), title: k => k.since ? 'In this state since ' + when(k.since) : ''},
+    ], keys, k => k.status === 'ok' ? 'done' : '') : h('div', {class: 'empty', text: 'No API keys found in the configured places.'}),
+    d.unchecked.length ? h('div', {class: 'sect'}, 'Not checked ', h('span', {class: 'sub', text: '· key files with no known provider check: ' + d.unchecked.join(', ')})) : null,
+    d.missing.length ? h('div', {class: 'sect'}, 'Places not found ', h('span', {class: 'sub', text: '· ' + d.missing.join(', ') + '. Change [keys] in netguard.toml if an app moved.'})) : null,
+  ].filter(Boolean));
+}
+setInterval(keyTick, 5000);
+
 function renderTab() {
   const d = data, body = $('body');
   for (const b of document.querySelectorAll('.tab')) b.setAttribute('aria-selected', b.dataset.tab === tab);
@@ -882,6 +924,8 @@ function renderTab() {
     renderConns();
   } else if (tab === 'packets') {
     if (changed('body', ['packets'])) packetsSkeleton();
+  } else if (tab === 'keys') {
+    renderKeys(); keyTick();
   } else if (tab === 'threats') {
     if (changed('body', ['threats'])) { body.replaceChildren(); delete cache['threat-meta']; delete cache['threat-list']; }
     renderThreats();
@@ -1139,7 +1183,7 @@ document.addEventListener('click', ev => { if (popOpen && !ev.target.closest('#p
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') { closePop(); document.querySelector('.menu')?.remove(); if (ev.target.matches('input')) ev.target.blur(); return; }
   if (ev.target.matches('input, textarea') || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  const order = ['review', 'all', 'conns', 'packets', 'rules', 'threats'];
+  const order = ['review', 'all', 'conns', 'packets', 'rules', 'threats', 'keys'];
   if (order[+ev.key - 1]) setTab(order[+ev.key - 1]);
   else if (ev.key === '/') { const box = tab === 'packets' ? $('cap-q') : tab === 'conns' ? $('filter') : tab === 'threats' ? $('threat-search') : null; if (box) { ev.preventDefault(); box.focus(); box.select(); } }
 });
@@ -1173,8 +1217,8 @@ async function tick() {
   }
 }
 $('bell').append(icon(ICONS.bell));
-if (!['review', 'all', 'conns', 'packets', 'rules', 'threats'].includes(tab)) tab = 'review';
-setWindow(win); tick(); setInterval(tick, 3000);
+if (!['review', 'all', 'conns', 'packets', 'rules', 'threats', 'keys'].includes(tab)) tab = 'review';
+setWindow(win); tick(); setInterval(tick, 3000); keyTick(true);
 </script>
 </body>
 </html>

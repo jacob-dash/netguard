@@ -5,3 +5,5 @@ netguard-*.crt
 netguard-*.key
 netguard-threats.json*
 netguard-repositories.json*
+# Local settings kept out of git
+*.local.toml
