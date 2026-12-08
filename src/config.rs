@@ -10,6 +10,7 @@ pub struct Config {
     pub detect: Detect,
     pub intel: Intel,
     pub repositories: Repositories,
+    pub keys: Keys,
     #[serde(rename = "rule")]
     pub rules: Vec<RuleDef>,
 }
@@ -86,6 +87,35 @@ pub struct Repositories {
 
 impl Default for Repositories {
     fn default() -> Self { Self { enabled: false, refresh_hours: 6 } }
+}
+
+/// API key health: keys the user's apps keep in files are tried against their own provider's
+/// account-information endpoint (built into keys.rs, never configurable) and reported as working or dead.
+/// `%NAME%` in a path is replaced by that environment variable.
+#[derive(Deserialize, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Keys {
+    pub enabled: bool,
+    pub refresh_hours: u32,
+    /// Folders of NAME.key files, one key per file.
+    pub key_dirs: Vec<String>,
+    /// KEY=value files (.env style).
+    pub env_files: Vec<String>,
+    /// JSON files whose string fields named like keys are read (one level deep, plus nested objects).
+    pub json_files: Vec<String>,
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Keys {
+            enabled: true,
+            refresh_hours: 12,
+            // Where keys live is set in the local netguard.toml; nothing is looked at by default.
+            key_dirs: Vec::new(),
+            env_files: Vec::new(),
+            json_files: Vec::new(),
+        }
+    }
 }
 
 #[derive(Deserialize, Clone)]

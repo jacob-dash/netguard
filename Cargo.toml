@@ -16,6 +16,8 @@ rcgen = "0.13"
 time = "0.3"
 toml = "1.2.1"
 winreg = "0.56.0"
+sha2 = "0.10"
+hmac = "0.12"
 
 [profile.release]
 opt-level = 2

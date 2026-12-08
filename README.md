@@ -102,6 +102,61 @@ Limits are 50 files per repository, 5 MB per file, and 5,000 packages per file.
 Results are kept in the Git-ignored `netguard-repositories.json`. Don't publish that
 file.
 
+## API keys
+
+The **API keys** tab shows whether the provider keys your apps keep in files still
+work. Each distinct key is tried against its own provider's account-information
+endpoint, which costs no credit. AbuseIPDB and SauceNAO have no such endpoint, so
+each check uses one call of their free daily allowance. Keys are checked on start,
+every `refresh_hours` after that, within a minute of a key's value changing, and
+every hour while the answer is unclear. No AI is involved. Nova's Discord bridge
+reads `/api/keys` every 10 minutes. It messages you when a key stops working,
+reminds you once a day while it stays broken, and tells you when it works again.
+`!keys` in her DM lists every key.
+
+Verdicts: `ok`, `dead` (the provider refused it: 401, 403, or its own "invalid key"
+text), `no_credit` (402), and `unknown` (no answer, rate limited, or some other code).
+`unknown` raises no alarm.
+
+The provider list, its URLs, and its headers are fixed in `src/keys.rs`. Settings
+only say where keys live, so no setting can send a key anywhere except the provider
+it belongs to. curl reads each request on its standard input, so a key never
+appears on a command line, in a log, or in the API.
+
+Keys that need more than a single probe have checks of their own:
+
+| Kind | How it is checked |
+|---|---|
+| GitHub OAuth app (client id + secret) | A sign-in exchange with a made-up code. GitHub answers "bad code" if the pair is right and "incorrect client credentials" if it isn't. |
+| AniList OAuth app | The same, using the redirect address NewsMap registered (`ANILIST_REDIRECT_URI`, or `PUBLIC_URL` / `localhost:PORT` + `/auth/callback`). |
+| AWS access key pair | STS `GetCallerIdentity`, signed with SigV4. Any key may call it, and it costs nothing. |
+| Discord webhook URL | A `GET` of the URL, which tells whether the webhook still exists. Nothing is posted. |
+| Nova's T3 Code sign-in (`t3-mcp.key`) | Its expiry, then an MCP `initialize` call to the local T3 Code server. |
+| OmniRoute (local gateway) | `GET /v1/models` on `127.0.0.1`. |
+| AISstream | A WebSocket subscription through Windows PowerShell. A real key gets a confirmation; a wrong one has the socket closed. |
+| Discord account token (Nova's calls) | Passive: read from the Discord bridge's own log, every minute. No call is made with the token, because unusual calls could put the account at risk. |
+
+A client id or access key id is looked for next to its secret (same file or
+`[section]`). A `..._SECRET_FILE` setting is followed to the file it names. Nothing
+is looked at until you list the places in your local `netguard.toml` (`%NAME%` is
+replaced by that environment variable):
+
+```toml
+[keys]
+enabled = true
+refresh_hours = 12
+key_dirs = ['%LOCALAPPDATA%\myapp\keys']                    # NAME.key files (INI-style ones like aws.key too)
+env_files = ['%USERPROFILE%\projects\myapp\.env', '%USERPROFILE%\.aws\credentials']
+json_files = ['%USERPROFILE%\projects\otherapp\config.json']
+```
+
+Not checked: secrets the apps issue themselves (session secrets, partychat and
+play tokens, NewsMap's notes key, the Flights admin token), since no provider can
+revoke them, and Canarytokens.
+
+`netguard keys` runs one check from a terminal and prints the verdicts, never the
+keys. To add a provider, add a line to `PROBES` in `src/keys.rs`.
+
 ## Local API
 
 All endpoints are served on loopback only, with host checks and no CORS. State-changing
@@ -113,6 +168,8 @@ All endpoints are served on loopback only, with host checks and no CORS. State-c
 | `GET /api/repository-threats` | Private repository dependency findings (read by NewsMap) |
 | `GET /api/threats` | Versioned public advisory snapshot (`schema_version`, `feeds`, `advisories`) |
 | `POST /api/repository-refresh` | Start a repository check now |
+| `GET /api/keys` | API key verdicts: provider, where each key is used, state; never the key (read by Nova's Discord bridge) |
+| `POST /api/keys-refresh` | Try every API key again now |
 | `POST /api/ack`, `/api/trust`, `/api/untrust` | Manage alerts and trusted programs |
 | `POST /api/block`, `/api/unblock` | Add or remove Windows Firewall blocks |
 | `POST /api/capture`, `GET /api/packet` | Packet capture |
