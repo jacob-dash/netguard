@@ -32,6 +32,27 @@ pub struct NewAlert<'a> {
     pub message: &'a str,
 }
 
+/// A dependency finding in one project (deps.rs). Kept for good once seen, so it is told only once.
+#[derive(Clone, Default, Debug, serde::Serialize)]
+pub struct DepRow {
+    pub project: String,
+    pub package: String,
+    pub ecosystem: String,
+    /// CVE id when there is one, else the GHSA or OSV id.
+    pub advisory: String,
+    /// The installed version(s), comma separated.
+    pub version: String,
+    pub severity: String,
+    /// First release that fixes every installed version; empty when none is listed.
+    pub fixed: String,
+    pub title: String,
+    pub aliases: Vec<String>,
+    /// Dependency files inside the project that show it.
+    pub manifests: Vec<String>,
+    pub first_seen: i64,
+    pub notified: bool,
+}
+
 type R<T> = rusqlite::Result<T>;
 
 impl Store {
@@ -60,7 +81,13 @@ impl Store {
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS trusted(key TEXT PRIMARY KEY, rule TEXT NOT NULL, program TEXT NOT NULL, ts INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS hostnames(ip TEXT PRIMARY KEY, name TEXT NOT NULL, ts INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS blocks(name TEXT PRIMARY KEY, ts INTEGER NOT NULL, rule TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS blocks(name TEXT PRIMARY KEY, ts INTEGER NOT NULL, rule TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS dep_findings(
+               project TEXT NOT NULL, package TEXT NOT NULL, advisory TEXT NOT NULL, ecosystem TEXT NOT NULL,
+               version TEXT NOT NULL, severity TEXT NOT NULL, fixed TEXT NOT NULL, title TEXT NOT NULL,
+               aliases TEXT NOT NULL, manifests TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+               notified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project, package, advisory));
+             CREATE TABLE IF NOT EXISTS osv_cache(id TEXT PRIMARY KEY, modified TEXT NOT NULL, body TEXT NOT NULL, fetched INTEGER NOT NULL);",
         )?;
         // Columns added since the first version: bring older databases up to date.
         for (table, column, decl) in [("alerts", "acked", "INTEGER NOT NULL DEFAULT 0"), ("signatures", "hash", "TEXT NOT NULL DEFAULT ''"), ("trusted", "hash", "TEXT"), ("blocks", "exe", "TEXT"), ("blocks", "ip", "TEXT")] {
@@ -199,6 +226,66 @@ impl Store {
     pub fn set_meta(&self, key: &str, value: &str) -> R<()> {
         self.db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?1,?2)", params![key, value])?;
         Ok(())
+    }
+
+    /// Save a scan's findings: new ones are added unnotified, known ones refreshed and marked seen at `ts`.
+    pub fn dep_record(&self, rows: &[DepRow], ts: i64) -> R<()> {
+        let tx = self.db.unchecked_transaction()?;
+        for r in rows {
+            tx.execute(
+                "INSERT INTO dep_findings(project,package,advisory,ecosystem,version,severity,fixed,title,aliases,manifests,first_seen,last_seen,notified)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,0)
+                 ON CONFLICT(project,package,advisory) DO UPDATE SET ecosystem=excluded.ecosystem, version=excluded.version,
+                   severity=excluded.severity, fixed=excluded.fixed, title=excluded.title, aliases=excluded.aliases,
+                   manifests=excluded.manifests, last_seen=excluded.last_seen",
+                params![r.project, r.package, r.advisory, r.ecosystem, r.version, r.severity, r.fixed, r.title,
+                    json!(r.aliases).to_string(), json!(r.manifests).to_string(), ts],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// The findings present in the scan made at `scan`.
+    pub fn dep_current(&self, scan: i64) -> R<Vec<DepRow>> {
+        let mut q = self.db.prepare(
+            "SELECT project,package,ecosystem,advisory,version,severity,fixed,title,aliases,manifests,first_seen,notified
+             FROM dep_findings WHERE last_seen=?1 ORDER BY project, package, advisory",
+        )?;
+        let list = |s: String| serde_json::from_str::<Vec<String>>(&s).unwrap_or_default();
+        q.query_map([scan], |r| {
+            Ok(DepRow {
+                project: r.get(0)?, package: r.get(1)?, ecosystem: r.get(2)?, advisory: r.get(3)?, version: r.get(4)?,
+                severity: r.get(5)?, fixed: r.get(6)?, title: r.get(7)?, aliases: list(r.get(8)?), manifests: list(r.get(9)?),
+                first_seen: r.get(10)?, notified: r.get::<_, i64>(11)? != 0,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn dep_mark_notified(&self, rows: &[DepRow]) -> R<()> {
+        let tx = self.db.unchecked_transaction()?;
+        for r in rows {
+            tx.execute("UPDATE dep_findings SET notified=1 WHERE project=?1 AND package=?2 AND advisory=?3", params![r.project, r.package, r.advisory])?;
+        }
+        tx.commit()
+    }
+
+    /// OSV advisory records by id, as last downloaded.
+    pub fn osv_cache(&self) -> R<HashMap<String, Value>> {
+        let mut q = self.db.prepare("SELECT id, body FROM osv_cache")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<R<Vec<_>>>()?;
+        Ok(rows.into_iter().filter_map(|(id, body)| Some((id, serde_json::from_str(&body).ok()?))).collect())
+    }
+
+    /// Keep downloaded advisory records; ones not downloaded again for 120 days are dropped.
+    pub fn osv_cache_put(&self, items: &[(String, Value)], ts: i64) -> R<()> {
+        let tx = self.db.unchecked_transaction()?;
+        for (id, body) in items {
+            let modified = body["modified"].as_str().unwrap_or_default();
+            tx.execute("INSERT OR REPLACE INTO osv_cache(id,modified,body,fetched) VALUES(?1,?2,?3,?4)", params![id, modified, body.to_string(), ts])?;
+        }
+        tx.execute("DELETE FROM osv_cache WHERE fetched < ?1", [ts - 120 * 86400])?;
+        tx.commit()
     }
 
     /// Every alert since a moment, newest first, each with a triage verdict:

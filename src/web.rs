@@ -141,6 +141,11 @@ fn handle(shared: &Arc<Shared>, hosts: Option<&[String]>, mut rq: Request) {
             drop(public);
             reply(rq, 200, "application/json", body)
         }
+        (Method::Get, "/api/deps") => {
+            let mut body = serde_json::to_value(&*shared.deps.read().unwrap()).unwrap_or_default();
+            body["now"] = json!(now());
+            reply(rq, 200, "application/json", body.to_string())
+        }
         (Method::Get, "/api/keys") => {
             let body = shared.keys.read().unwrap().snapshot().to_string();
             reply(rq, 200, "application/json", body)
@@ -173,7 +178,7 @@ fn handle(shared: &Arc<Shared>, hosts: Option<&[String]>, mut rq: Request) {
             drop(names);
             reply_with(rq, 200, "application/vnd.tcpdump.pcap", file, Some("netguard-capture.pcap"))
         }
-        (Method::Post, "/api/ack" | "/api/trust" | "/api/untrust" | "/api/capture" | "/api/block" | "/api/unblock" | "/api/repository-refresh" | "/api/keys-refresh") => {
+        (Method::Post, "/api/ack" | "/api/trust" | "/api/untrust" | "/api/capture" | "/api/block" | "/api/unblock" | "/api/repository-refresh" | "/api/keys-refresh" | "/api/deps-refresh") => {
             // Changes are only accepted from the dashboard itself: a custom header no other
             // website can attach, and an Origin (when the browser sends one) that is ours.
             let own_origin = header(&rq, "Origin").is_none_or(|o| hosts.is_none_or(|h| h.iter().any(|h| o == format!("http://{h}") || o == format!("https://{h}"))));
@@ -202,6 +207,11 @@ fn change(shared: &Arc<Shared>, path: &str, body: &Value) -> Result<(), String> 
         "/api/keys-refresh" => {
             if !shared.cfg.read().unwrap().keys.enabled { return Err("Key checks are off in netguard.toml".into()); }
             shared.keys_refresh.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        "/api/deps-refresh" => {
+            if !shared.cfg.read().unwrap().deps.enabled { return Err("Dependency checks are off in netguard.toml".into()); }
+            shared.deps_refresh.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
         "/api/repository-refresh" => {

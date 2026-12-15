@@ -8,16 +8,19 @@ use std::os::windows::process::CommandExt;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Finding {
-    id: String,
-    aliases: Vec<String>,
-    title: String,
-    severity: String,
-    package: String,
-    version: String,
-    manifest: String,
-    fixed: Vec<String>,
+    pub(crate) id: String,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) title: String,
+    pub(crate) severity: String,
+    pub(crate) package: String,
+    pub(crate) version: String,
+    pub(crate) manifest: String,
+    pub(crate) fixed: Vec<String>,
     source: String,
     alert_number: Option<u64>,
+    /// Not a vulnerability: an "unmaintained" or "unsound" notice (RustSec informational advisories).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) informational: bool,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -49,11 +52,11 @@ pub struct Scan {
     repositories: Vec<Repository>,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Package { ecosystem: String, name: String, version: String }
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Package { pub(crate) ecosystem: String, pub(crate) name: String, pub(crate) version: String }
 
 #[derive(Default)]
-struct Inventory { packages: Vec<Package>, skipped: usize }
+pub(crate) struct Inventory { pub(crate) packages: Vec<Package>, pub(crate) skipped: usize }
 
 fn deduplicate(findings: Vec<Finding>) -> Vec<Finding> {
     let mut merged: BTreeMap<(String, String, String, String), Finding> = BTreeMap::new();
@@ -71,7 +74,7 @@ fn deduplicate(findings: Vec<Finding>) -> Vec<Finding> {
     merged.into_values().collect()
 }
 
-fn text(v: &Value, key: &str) -> String {
+pub(crate) fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().chars().take(2000).collect()
 }
 
@@ -124,7 +127,7 @@ fn github(path: &str, paginate: bool) -> Result<Value, String> {
     serde_json::from_slice(&command(cmd, None)?).map_err(|_| "GitHub returned invalid JSON".into())
 }
 
-fn osv(path: &str, input: Option<Value>) -> Result<Value, String> {
+pub(crate) fn osv(path: &str, input: Option<Value>) -> Result<Value, String> {
     let mut cmd = Command::new("curl.exe");
     cmd.args(["-q", "-fsS", "--proto", "=https", "--connect-timeout", "10", "--max-time", "40", "--max-filesize", "20000000"]);
     let input = input.map(|v| v.to_string().into_bytes());
@@ -134,9 +137,9 @@ fn osv(path: &str, input: Option<Value>) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|_| "OSV returned invalid JSON".into())
 }
 
-fn identifier(s: &str) -> bool { !s.is_empty() && s.len() <= 200 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) }
+pub(crate) fn identifier(s: &str) -> bool { !s.is_empty() && s.len() <= 200 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) }
 fn repo_name(s: &str) -> bool { let parts: Vec<_> = s.split('/').collect(); parts.len() == 2 && parts.iter().all(|s| identifier(s) && *s != "." && *s != "..") }
-fn encode(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect() }
+pub(crate) fn encode(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect() }
 fn file_kind(path: &str) -> Option<&'static str> {
     match path.rsplit('/').next().unwrap_or(path) {
         "Cargo.lock" => Some("cargo"), "package-lock.json" | "npm-shrinkwrap.json" => Some("npm"),
@@ -146,11 +149,12 @@ fn file_kind(path: &str) -> Option<&'static str> {
     }
 }
 
-fn inventory(kind: &str, bytes: &[u8]) -> Result<Inventory, String> {
+pub(crate) fn inventory(kind: &str, bytes: &[u8]) -> Result<Inventory, String> {
     let raw = std::str::from_utf8(bytes).map_err(|_| "Dependency file is not UTF-8")?;
     let mut inv = Inventory::default();
     let mut add = |ecosystem: &str, name: &str, version: &str, public: bool| {
-        if public && !name.is_empty() && !version.is_empty() && version.len() < 200
+        if public && !name.is_empty() && name.len() <= 214 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"@/._-+~".contains(&b))
+            && !version.is_empty() && version.len() < 200
             && version.bytes().next().is_some_and(|b| b.is_ascii_digit())
             && version.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-!_".contains(&b)) {
             inv.packages.push(Package { ecosystem: ecosystem.into(), name: name.into(), version: version.into() });
@@ -210,20 +214,99 @@ fn inventory(kind: &str, bytes: &[u8]) -> Result<Inventory, String> {
                 add("PyPI", name.trim().split('[').next().unwrap_or(""), version, public && !rest.starts_with('='));
             }
         }
+        // go.mod: every required module, direct and indirect, at the exact version the build uses.
+        // OSV lists Go versions without the leading "v". Modules replaced by a local folder are skipped.
+        "gomod" => {
+            let mut replaced = HashSet::new();
+            let (mut block, mut entries) = ("", Vec::new());
+            for line in raw.lines() {
+                let line = line.split("//").next().unwrap_or("").trim();
+                if line.is_empty() { continue; }
+                if line == ")" { block = ""; continue; }
+                let (head, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(h, r)| (h, r.trim()));
+                let (kind, item) = match head {
+                    "require" | "replace" if rest == "(" => { block = if head == "require" { "require" } else { "replace" }; continue }
+                    "require" | "replace" => (head, rest),
+                    _ if !block.is_empty() => (block, line),
+                    _ => continue,
+                };
+                if kind == "replace" {
+                    if let Some((from, to)) = item.split_once("=>") {
+                        let target = to.trim();
+                        if target.starts_with('.') || target.starts_with('/') || target.contains(":\\") {
+                            replaced.insert(from.split_whitespace().next().unwrap_or("").to_string());
+                        }
+                    }
+                } else { entries.push(item.to_string()); }
+            }
+            for item in entries {
+                let mut parts = item.split_whitespace();
+                let (name, version) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                add("Go", name, version.strip_prefix('v').unwrap_or(""), !replaced.contains(name));
+            }
+        }
+        // go.sum without a go.mod beside it: the modules whose code was downloaded (not the go.mod-only lines).
+        "gosum" => {
+            for line in raw.lines() {
+                let mut parts = line.split_whitespace();
+                let (name, version) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                if name.is_empty() || version.ends_with("/go.mod") { continue; }
+                add("Go", name, version.strip_prefix('v').unwrap_or(""), true);
+            }
+        }
+        // package.json with no lockfile beside it: only exactly pinned versions say what is installed.
+        "packagejson" => {
+            let v: Value = serde_json::from_str(raw).map_err(|_| "Invalid package.json")?;
+            for group in ["dependencies", "devDependencies", "optionalDependencies"] {
+                for (name, spec) in v[group].as_object().into_iter().flatten() {
+                    let spec = spec.as_str().unwrap_or("").trim();
+                    let exact = spec.strip_prefix('=').unwrap_or(spec);
+                    add("npm", name, exact, exact.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)));
+                }
+            }
+        }
+        // pyproject.toml with no lockfile beside it: exact `name==version` pins in [project] dependencies.
+        "pyproject" => {
+            let v: toml::Value = toml::from_str(raw).map_err(|_| "Invalid pyproject.toml")?;
+            let project = v.get("project");
+            let lists = project.and_then(|p| p.get("dependencies")).and_then(toml::Value::as_array).into_iter().flatten()
+                .chain(project.and_then(|p| p.get("optional-dependencies")).and_then(toml::Value::as_table).into_iter()
+                    .flat_map(|t| t.values()).filter_map(toml::Value::as_array).flatten());
+            for spec in lists.filter_map(toml::Value::as_str) {
+                let spec = spec.split(';').next().unwrap_or("").trim();
+                match spec.split_once("==") {
+                    Some((name, version)) if !version.starts_with('=') =>
+                        add("PyPI", name.trim().split('[').next().unwrap_or("").trim(), version.trim(), true),
+                    _ => add("PyPI", "", "", false),
+                }
+            }
+        }
         _ => return Err("Unsupported dependency file".into()),
     }
     inv.packages.sort(); inv.packages.dedup();
     Ok(inv)
 }
 
-#[derive(Default)]
-struct Lookup {
+pub(crate) type Transport = fn(&str, Option<Value>) -> Result<Value, String>;
+
+pub(crate) struct Lookup {
     matches: BTreeMap<Package, Vec<String>>,
-    details: HashMap<String, Value>,
+    /// Advisory records by id. May be filled from a cache before querying: a record is fetched again
+    /// only when OSV says it was modified since.
+    pub(crate) details: HashMap<String, Value>,
+    /// Ids whose record was downloaded during this lookup (to write back to a cache).
+    pub(crate) fetched: Vec<String>,
+    /// How OSV is reached; tests swap in canned answers.
+    pub(crate) transport: Transport,
+}
+
+impl Default for Lookup {
+    fn default() -> Self { Lookup { matches: BTreeMap::new(), details: HashMap::new(), fetched: Vec::new(), transport: osv } }
 }
 
 impl Lookup {
-    fn query(&mut self, packages: &[Package]) -> Result<(), String> {
+    pub(crate) fn query(&mut self, packages: &[Package]) -> Result<(), String> {
+        let osv = self.transport;
         let missing: Vec<_> = packages.iter().filter(|p| !self.matches.contains_key(*p)).cloned().collect();
         for batch in missing.chunks(100) {
             let queries: Vec<_> = batch.iter().map(|p| json!({"package":{"ecosystem":p.ecosystem,"name":p.name},"version":p.version})).collect();
@@ -231,20 +314,25 @@ impl Lookup {
             let results = response["results"].as_array().filter(|r| r.len() == batch.len()).ok_or("Incomplete OSV batch response")?;
             for (package, result) in batch.iter().zip(results) {
                 if result["next_page_token"].as_str().is_some_and(|s| !s.is_empty()) { return Err("OSV result limit reached; coverage incomplete".into()); }
-                let ids: Vec<String> = result["vulns"].as_array().into_iter().flatten().map(|v| text(v, "id")).filter(|s| identifier(s)).collect();
-                for id in &ids {
-                    if !self.details.contains_key(id) {
-                        let detail = osv(&format!("v1/vulns/{}", encode(id)), None)?;
-                        if text(&detail, "id") != *id { return Err("OSV advisory identity mismatch".into()); }
+                let mut ids = Vec::new();
+                for v in result["vulns"].as_array().into_iter().flatten() {
+                    let (id, modified) = (text(v, "id"), text(v, "modified"));
+                    if !identifier(&id) { continue; }
+                    let current = self.details.get(&id).is_some_and(|d| modified.is_empty() || text(d, "modified") == modified);
+                    if !current {
+                        let detail = osv(&format!("v1/vulns/{}", encode(&id)), None)?;
+                        if text(&detail, "id") != id { return Err("OSV advisory identity mismatch".into()); }
                         self.details.insert(id.clone(), detail);
+                        self.fetched.push(id.clone());
                     }
+                    ids.push(id);
                 }
                 self.matches.insert(package.clone(), ids);
             }
         }
         Ok(())
     }
-    fn findings(&self, package: &Package, manifest: &str) -> Vec<Finding> {
+    pub(crate) fn findings(&self, package: &Package, manifest: &str) -> Vec<Finding> {
         self.matches.get(package).into_iter().flatten().filter_map(|id| {
             let v = self.details.get(id)?;
             if !v["withdrawn"].is_null() { return None; }
@@ -252,9 +340,11 @@ impl Lookup {
             aliases.push(id.clone()); aliases.sort(); aliases.dedup();
             let mut fixed = Vec::new();
             let mut severity = text(&v["database_specific"], "severity").to_lowercase();
+            let mut informational = !v["database_specific"]["informational"].is_null();
             for affected in v["affected"].as_array().into_iter().flatten() {
                 if text(&affected["package"], "name") != package.name || text(&affected["package"], "ecosystem") != package.ecosystem { continue; }
                 if severity.is_empty() { severity = text(&affected["database_specific"], "severity").to_lowercase(); }
+                informational |= !affected["database_specific"]["informational"].is_null();
                 for range in affected["ranges"].as_array().into_iter().flatten() {
                     for event in range["events"].as_array().into_iter().flatten() {
                         if let Some(version) = event["fixed"].as_str() { fixed.push(version.to_string()); }
@@ -262,10 +352,35 @@ impl Lookup {
                 }
             }
             fixed.sort(); fixed.dedup();
+            if severity.is_empty() {
+                // No rating from the database: work one out from a CVSS v3 vector, when there is one.
+                severity = v["severity"].as_array().into_iter().flatten().filter(|s| text(s, "type") == "CVSS_V3")
+                    .find_map(|s| cvss3_rating(&text(s, "score"))).unwrap_or_default().into();
+            }
+            if severity == "moderate" { severity = "medium".into(); }
             Some(Finding { id: id.clone(), aliases, title: text(v, "summary"), severity: if severity.is_empty() { "unknown".into() } else { severity },
-                package: package.name.clone(), version: package.version.clone(), manifest: manifest.into(), fixed, source: "OSV version match".into(), alert_number: None })
+                package: package.name.clone(), version: package.version.clone(), manifest: manifest.into(), fixed, source: "OSV version match".into(), alert_number: None, informational })
         }).collect()
     }
+}
+
+/// Qualitative rating of a CVSS v3.x base vector, by the specification's base-score formula.
+pub(crate) fn cvss3_rating(vector: &str) -> Option<&'static str> {
+    let metric: HashMap<&str, &str> = vector.split('/').filter_map(|m| m.split_once(':')).collect();
+    if !metric.get("CVSS").is_some_and(|v| v.starts_with('3')) { return None; }
+    let get = |k: &str, table: &[(&str, f64)]| table.iter().find(|(n, _)| Some(n) == metric.get(k)).map(|(_, v)| *v);
+    let changed = *metric.get("S")? == "C";
+    let av = get("AV", &[("N", 0.85), ("A", 0.62), ("L", 0.55), ("P", 0.2)])?;
+    let ac = get("AC", &[("L", 0.77), ("H", 0.44)])?;
+    let pr = get("PR", &[("N", 0.85), ("L", if changed { 0.68 } else { 0.62 }), ("H", if changed { 0.5 } else { 0.27 })])?;
+    let ui = get("UI", &[("N", 0.85), ("R", 0.62)])?;
+    let cia = [("H", 0.56), ("L", 0.22), ("N", 0.0)];
+    let iss = 1.0 - (1.0 - get("C", &cia)?) * (1.0 - get("I", &cia)?) * (1.0 - get("A", &cia)?);
+    let impact = if changed { 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02).powi(15) } else { 6.42 * iss };
+    let exploitability = 8.22 * av * ac * pr * ui;
+    let roundup = |x: f64| (x * 10.0 - 1e-9).ceil() / 10.0;
+    let score = if impact <= 0.0 { 0.0 } else if changed { roundup((1.08 * (impact + exploitability)).min(10.0)) } else { roundup((impact + exploitability).min(10.0)) };
+    Some(match score { s if s >= 9.0 => "critical", s if s >= 7.0 => "high", s if s >= 4.0 => "medium", s if s > 0.0 => "low", _ => "none" })
 }
 
 fn base64(s: &str) -> Result<Vec<u8>, String> {
@@ -296,7 +411,7 @@ fn scan_repo(meta: &Value, lookup: &mut Lookup) -> Result<Repository, String> {
                 let fixed = text(&v["first_patched_version"], "identifier");
                 repo.findings.push(Finding { id, aliases, title: text(a,"summary"), severity: text(a,"severity"), package: text(&alert["dependency"]["package"],"name"),
                     version: format!("Affected range: {}", text(v,"vulnerable_version_range")), manifest: text(&alert["dependency"],"manifest_path"),
-                    fixed: if fixed.is_empty() { vec![] } else { vec![fixed] }, source: "GitHub Dependabot".into(), alert_number: alert["number"].as_u64() });
+                    fixed: if fixed.is_empty() { vec![] } else { vec![fixed] }, source: "GitHub Dependabot".into(), alert_number: alert["number"].as_u64(), informational: false });
             }
             repo.status = "checked".into(); repo.checked = now();
             repo.notes.push("GitHub Dependabot alerts on the default branch; coverage follows GitHub's dependency graph.".into());
@@ -434,6 +549,28 @@ mod tests {
         let inv=inventory("requirements",b"example==1.2.3\nother>=2\n").unwrap();
         assert_eq!(inv.packages.len(),1); assert_eq!(inv.skipped,1);
         assert!(inventory("requirements",b"--extra-index-url https://private.invalid/\nexample==1.2.3").unwrap().packages.is_empty());
+    }
+    #[test]
+    fn go_modules_python_and_npm_manifests_only_count_exact_versions() {
+        let inv = inventory("gomod", b"module x\n\ngo 1.22\n\nrequire golang.org/x/net v0.17.0\nrequire (\n\tgithub.com/a/b v1.2.3 // indirect\n\tgithub.com/local/c v0.0.1\n)\nreplace github.com/local/c => ../c\n").unwrap();
+        let names: Vec<_> = inv.packages.iter().map(|p| (p.name.as_str(), p.version.as_str())).collect();
+        assert_eq!(names, [("github.com/a/b", "1.2.3"), ("golang.org/x/net", "0.17.0")]);
+        assert_eq!(inv.skipped, 1);
+        let inv = inventory("gosum", b"golang.org/x/text v0.3.7 h1:x=\ngolang.org/x/text v0.3.7/go.mod h1:y=\n").unwrap();
+        assert_eq!(inv.packages.len(), 1);
+        let inv = inventory("pyproject", b"[project]\ndependencies = ['requests==2.31.0', 'flask>=2', 'uvicorn[standard]==0.30.0 ; python_version>\"3.8\"']\n").unwrap();
+        assert_eq!(inv.packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["requests", "uvicorn"]);
+        let inv = inventory("packagejson", br#"{"dependencies":{"lodash":"4.17.20","express":"^4.18.0","local":"file:../x"},"devDependencies":{"vite":"=5.0.0"}}"#).unwrap();
+        assert_eq!(inv.packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["lodash", "vite"]);
+        assert_eq!(inv.skipped, 2);
+    }
+    #[test]
+    fn cvss_vectors_are_rated_like_the_specification() {
+        assert_eq!(cvss3_rating("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"), Some("critical")); // 9.8
+        assert_eq!(cvss3_rating("CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H"), Some("high")); // 7.2
+        assert_eq!(cvss3_rating("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"), Some("medium")); // 6.1
+        assert_eq!(cvss3_rating("CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N"), Some("low")); // 1.8
+        assert_eq!(cvss3_rating("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"), None);
     }
     #[test]
     fn decodes_blob_content_and_rejects_endpoint_traversal() {

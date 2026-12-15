@@ -11,6 +11,7 @@ pub struct Config {
     pub intel: Intel,
     pub repositories: Repositories,
     pub keys: Keys,
+    pub deps: Deps,
     #[serde(rename = "rule")]
     pub rules: Vec<RuleDef>,
 }
@@ -118,6 +119,37 @@ impl Default for Keys {
     }
 }
 
+/// Dependency vulnerability watch over local project folders (deps.rs). Report only: nothing is updated.
+/// `%NAME%` in a path is replaced by that environment variable.
+#[derive(Deserialize, Clone, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Deps {
+    pub enabled: bool,
+    /// Folders whose subfolders are projects (each subfolder, or link to one, is a project).
+    pub paths: Vec<String>,
+    pub interval_hours: u32,
+    /// Lowest severity that is notified: "low" | "medium" | "high" | "critical". Unrated counts as medium.
+    pub min_severity: String,
+    /// Nova's Discord outbox folder. Empty: findings show in the dashboard only.
+    pub outbox: String,
+    /// Folder names never walked into ("*" at either end matches any text there; case is ignored).
+    pub skip: Vec<String>,
+}
+
+impl Default for Deps {
+    fn default() -> Self {
+        Deps {
+            enabled: false,
+            paths: Vec::new(),
+            interval_hours: 6,
+            min_severity: "medium".into(),
+            outbox: String::new(),
+            skip: ["node_modules*", "target", ".git", "*archive*", "*backup*", "data", ".venv", "venv", "__pycache__", "site-packages", "_worktrees"]
+                .map(String::from).to_vec(),
+        }
+    }
+}
+
 #[derive(Deserialize, Clone)]
 #[serde(untagged)]
 pub enum OneOrMany {
@@ -185,6 +217,12 @@ pub fn load(path: &Path) -> Result<Config, String> {
     }
     if let Some(u) = cfg.intel.urls.iter().find(|u| !u.starts_with("https://") && !u.starts_with("http://")) {
         return Err(format!("intel.urls entry '{u}' must start with https:// or http://"));
+    }
+    if !["low", "medium", "high", "critical"].contains(&cfg.deps.min_severity.as_str()) {
+        return Err(format!("deps.min_severity '{}' must be low, medium, high or critical", cfg.deps.min_severity));
+    }
+    if cfg.deps.interval_hours == 0 {
+        return Err("deps.interval_hours must be at least 1".into());
     }
     Ok(cfg)
 }

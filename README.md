@@ -24,7 +24,7 @@ does not remove anything; blocking happens only when you ask for it.
   exclusions added, Firewall/UAC off, Remote Desktop on, proxy or hosts-file changes.
 - **Threat Analysis:** CISA Known Exploited Vulnerabilities and recent GitHub
   security advisories, plus optional dependency findings for your own GitHub
-  repositories.
+  repositories and for the projects on this PC (told on Discord when new).
 - **Live view:** traffic rates, active connections, busiest programs, and packet capture.
 
 Alerts are sorted into *act now* and *take a look*. Repeats within a cooldown window
@@ -52,6 +52,7 @@ capture remain on Netguard's own dashboard, which the panel links to.
 netguard [run] [--config <file>]          monitor traffic and serve the dashboard (default)
 netguard open [--config <file>]           open the running dashboard as an app window
 netguard check [--config <file>]          validate the config and list its rules
+netguard deps [--config <file>]           scan local project dependencies once and tell new findings
 netguard unblock [--config <file>]        remove every firewall block Netguard created (Administrator)
 netguard https-remove [--config <file>]   undo the local HTTPS setup (Administrator)
 ```
@@ -101,6 +102,73 @@ missing lockfiles, unsupported ecosystems, or errors never count as a clean resu
 Limits are 50 files per repository, 5 MB per file, and 5,000 packages per file.
 Results are kept in the Git-ignored `netguard-repositories.json`. Don't publish that
 file.
+
+### Local project dependencies
+
+Netguard can also watch the projects on this PC. Every subfolder of a `[deps]` path (or a link to
+one) is a project. Netguard reads the dependency files in each project, matches the exact installed
+versions against [OSV](https://osv.dev/) in one batch query, and reports what is known to be vulnerable.
+It reports only. It never updates, installs, builds, or runs anything.
+
+```toml
+[deps]
+enabled = true
+paths = ['%USERPROFILE%\projects', '%USERPROFILE%\.t3\projects']   # %NAME% = environment variable
+interval_hours = 6          # and once on start
+min_severity = "medium"     # lowest severity told: low | medium | high | critical
+outbox = '%USERPROFILE%\nova\data\discord\outbox'               # "" = dashboard only
+skip = ["node_modules*", "target", ".git", "*archive*", "*backup*", "data", ".venv", "venv",
+        "__pycache__", "site-packages", "_worktrees"]
+```
+
+| File | What counts |
+| --- | --- |
+| `Cargo.lock` | crates.io packages (git and path dependencies are skipped) |
+| `package-lock.json`, `npm-shrinkwrap.json` | packages resolved from the npm registry |
+| `package.json` | exactly pinned versions, only when no lockfile is beside it |
+| `uv.lock`, `poetry.lock`, `Pipfile.lock` | PyPI packages |
+| `requirements*.txt` | exact `==` pins (ranges and custom indexes are not guessed) |
+| `pyproject.toml` | exact `==` pins in `[project]`, only when no lockfile is beside it |
+| `go.mod` | every required module, direct and indirect (local `replace` targets are skipped) |
+| `go.sum` | downloaded modules, only when there is no `go.mod` |
+
+Notes on how it works:
+
+- **Which folders:** folders matching `skip` are never entered. A `*` at either end matches any text,
+  and case is ignored. Links inside a project are not followed. A folder reached twice (a link to a
+  project, or a link to a folder inside one) is read once.
+- **What is a finding:** a finding is an OSV advisory for the exact version a file pins. Advisories
+  that share an id across databases (a GHSA and its RUSTSEC or PYSEC twin) count once.
+  Informational RustSec notices ("unmaintained", "unsound") are left out. Severity comes from the
+  advisory database. When the database gives none, it comes from the CVSS v3 vector. With no vector
+  either, it is "unrated", which counts as medium.
+- **What is fixed:** "fixed in" is the first release that fixes the installed version.
+- **Cache:** advisory records are kept in the database (`osv_cache`). One is downloaded again only
+  when OSV says it changed. The first scan downloads every matching record and can take a few
+  minutes. Later scans make only the batch queries.
+- **Telling:** each project, package and advisory is told once. It is stored in the database's
+  `dep_findings` table for good, so a restart or a later scan never repeats it.
+
+**What is told.** At most one message per scan, at or above `min_severity`, through Nova's Discord
+bridge. Netguard writes one `msg-<number>.json` file (`{"text","kind","at"}`, written as `.tmp` then
+renamed) into the bridge's outbox folder, the same mechanism other apps use. The bridge posts it to
+the owner's DM. The message is plain text, one line per project, most severe first, and is cut to
+fit one Discord post:
+
+```text
+NetGuard: 2 new vulnerable dependencies in 1 project
+crm: lodash 4.17.20 has CVE-2021-23337 (high) and 1 more, fixed in 4.17.21
+```
+
+Each project with new findings also raises one `vulnerable-dependency` alert on the dashboard. These
+alerts follow the usual cooldown. A message is held, and its findings wait for the next scan, if the
+previous message went out less than `alert_cooldown_secs` ago. "Always allow" on a project's alert
+silences that project, on Discord too. Findings below `min_severity` are still shown in the
+dashboard's Threat Analysis tab under **Your projects**, with **Check now**.
+
+**What leaves this PC.** OSV receives only ecosystem, package name and version. Messages and the API
+name a project by its folder name and a file by its place inside the project, never by full path.
+Nothing is read from `.env` or key files.
 
 ## API keys
 
@@ -168,6 +236,8 @@ All endpoints are served on loopback only, with host checks and no CORS. State-c
 | `GET /api/repository-threats` | Private repository dependency findings (read by NewsMap) |
 | `GET /api/threats` | Versioned public advisory snapshot (`schema_version`, `feeds`, `advisories`) |
 | `POST /api/repository-refresh` | Start a repository check now |
+| `GET /api/deps` | Local project dependency findings, scan state, and whether an outbox is set (never its path) |
+| `POST /api/deps-refresh` | Start a local dependency check now |
 | `GET /api/keys` | API key verdicts: provider, where each key is used, state; never the key (read by Nova's Discord bridge) |
 | `POST /api/keys-refresh` | Try every API key again now |
 | `POST /api/ack`, `/api/trust`, `/api/untrust` | Manage alerts and trusted programs |
@@ -180,6 +250,9 @@ All endpoints are served on loopback only, with host checks and no CORS. State-c
 cargo test
 # live check of the public feed formats:
 cargo test threats::tests::live_public_feeds -- --ignored --nocapture
+# dependency watch: sample projects and lockfiles against canned OSV answers, then against the real API
+cargo test deps::
+cargo test deps::tests::live_osv -- --ignored --nocapture
 ```
 
 Don't commit databases, packet captures, certificates or private keys, threat caches,

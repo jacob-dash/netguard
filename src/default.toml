@@ -35,6 +35,17 @@ refresh_hours = 24
 enabled = false
 refresh_hours = 6
 
+[deps]
+# Dependency vulnerability watch over local project folders. Every subfolder of a path (or link to one)
+# is a project; its lockfiles are matched against OSV by exact version. Report only: nothing is updated.
+# New findings are told once: one grouped message per scan in Nova's Discord outbox, plus a dashboard alert.
+enabled = false
+paths = []                    # e.g. ['%USERPROFILE%\projects']   (%NAME% = environment variable)
+interval_hours = 6            # also runs once on start
+min_severity = "medium"       # lowest severity told: low | medium | high | critical (unrated counts as medium)
+outbox = ""                   # Nova's Discord outbox folder; "" = dashboard only
+skip = ["node_modules*", "target", ".git", "*archive*", "*backup*", "data", ".venv", "venv", "__pycache__", "site-packages", "_worktrees"]
+
 # ---------------------------------------------------------------------------
 # Rules apply to OUTBOUND TCP connections. Every condition given must match.
 #

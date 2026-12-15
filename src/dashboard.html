@@ -709,6 +709,7 @@ function renderThreats() {
         h('h2', {text: 'Threat Analysis'}),
         h('p', {class: 'threat-copy', text: 'See dependency vulnerabilities affecting your GitHub repositories, with evidence, available fixes, and explicit coverage gaps. General security news stays below.'})),
         h('span', {class: 'tag', text: 'Read-only checks'})),
+      h('section', {id: 'deps-area', 'aria-label': 'Your project dependencies'}),
       h('section', {id: 'repository-area', 'aria-label': 'Your repository security'}),
       h('details', {class: 'public-feed-view'}, h('summary', {text: 'Public advisory feed · hourly updates'}),
       h('div', {class: 'threat-metrics', id: 'threat-metrics'}),
@@ -741,6 +742,7 @@ function renderThreats() {
     $('threat-error').hidden = !errors.length; $('threat-error').textContent = errors.join(' ');
   }
   renderThreatList();
+  renderDeps();
   renderRepositories();
   threatTick();
 }
@@ -779,6 +781,62 @@ async function repositoryTick() {
     repositoryData = await r.json(); repositoryError = '';
   } catch { repositoryError = 'Cannot reach the repository reader. Any previous results below may be stale.'; }
   finally { repositoryLoading = false; repositoryFetched = Date.now(); if (tab === 'threats') renderRepositories(); }
+}
+/* Local project dependencies (deps.rs): exact versions in lockfiles under the [deps] paths, matched against OSV. */
+let depsData = null, depsError = '', depsLoading = false, depsFetched = 0;
+async function depsTick() {
+  if (tab !== 'threats' || depsLoading || Date.now() - depsFetched < 10000) return;
+  depsLoading = true;
+  try { const r = await fetch('/api/deps', {signal: AbortSignal.timeout(15000)}); if (!r.ok) throw new Error(); depsData = await r.json(); depsError = ''; }
+  catch { depsError = 'Cannot reach the dependency checker. Any previous results below may be stale.'; }
+  finally { depsLoading = false; depsFetched = Date.now(); if (tab === 'threats') renderDeps(); }
+}
+function renderDeps() {
+  const area = $('deps-area'); if (!area) return;
+  if (!$('deps-findings')) {
+    const search = h('input', {id: 'deps-search', type: 'search', placeholder: 'Search project, package, CVE…', 'aria-label': 'Search project findings'});
+    search.addEventListener('input', renderDeps);
+    area.replaceChildren(
+      h('div', {class: 'repo-heading'}, h('h3', {text: 'Your projects'}), h('span', {class: 'sub', id: 'deps-sub'}),
+        h('button', {id: 'deps-refresh', class: 'btn', text: 'Check now', on: {click: async () => {
+          const b = $('deps-refresh'); b.disabled = true; b.textContent = 'Requesting…';
+          await post('/api/deps-refresh', {}); depsFetched = 0; await depsTick();
+        }}})),
+      h('div', {class: 'threat-metrics', id: 'deps-metrics'}),
+      h('p', {class: 'sub', id: 'deps-progress', 'aria-live': 'polite'}),
+      h('p', {class: 'repo-notice', id: 'deps-error', role: 'status'}),
+      h('div', {class: 'threat-controls'}, search),
+      h('div', {class: 'threat-list', id: 'deps-findings'}),
+      h('details', {class: 'repo-coverage-summary'}, h('summary', {id: 'deps-notes-title', text: 'Files not read'}), h('div', {class: 'repo-coverage', id: 'deps-notes'})));
+    delete cache['deps'];
+  }
+  const d = depsData, query = $('deps-search').value.trim().toLowerCase();
+  const button = $('deps-refresh'); button.disabled = !d?.enabled || d.running; button.textContent = d?.running ? 'Checking…' : 'Check now';
+  if (!changed('deps', [d, depsError, query])) { depsTick(); return; }
+  const rank = {critical: 0, high: 1, medium: 2, unknown: 2, low: 3};
+  const all = (d?.findings || []), findings = all.filter(f => [f.project, f.package, f.version, f.advisory, f.title, ...f.aliases, ...f.manifests].join(' ').toLowerCase().includes(query))
+    .sort((a, b) => (rank[a.severity] ?? 4) - (rank[b.severity] ?? 4) || a.project.localeCompare(b.project) || a.package.localeCompare(b.package));
+  const metric = (value, text, cls = '') => h('div', {class: 'threat-metric ' + cls}, h('strong', {text: value}), h('span', {text}));
+  $('deps-sub').textContent = d?.enabled ? `every ${d.interval_hours} h · notify from ${d.min_severity}` : '';
+  $('deps-metrics').replaceChildren(metric(d?.projects || 0, 'projects'), metric(d?.packages || 0, 'package versions'),
+    metric(all.length, 'findings', 'exploited'), metric(new Set(all.map(f => f.project)).size, 'projects affected'));
+  const told = d?.notify?.last_sent ? ' Last Discord message ' + new Date(d.notify.last_sent * 1000).toLocaleString() + '.' : '';
+  $('deps-progress').textContent = !d ? 'Connecting to the dependency checker…' : !d.enabled ? 'Dependency checks are off. Set [deps].enabled and [deps].paths in netguard.toml.'
+    : d.running ? 'Checking project dependencies…'
+    : d.completed ? `Last check ${new Date(d.completed * 1000).toLocaleString()}: ${d.files} dependency files. ${d.notify?.configured ? 'New findings go to Nova on Discord' : 'No outbox set: findings show here only'}${d.notify?.last_status ? ' (' + d.notify.last_status + ')' : ''}.${told}` : 'Waiting for the first check.';
+  $('deps-error').textContent = [depsError, d?.error].filter(Boolean).join(' ');
+  $('deps-notes-title').textContent = `Files not read · ${(d?.notes || []).length}`;
+  $('deps-notes').replaceChildren(...(d?.notes || []).map(n => h('p', {class: 'sub', text: n})));
+  $('deps-findings').replaceChildren(...(findings.length ? findings.slice(0, 100).map(f => h('article', {class: 'advisory'},
+    h('div', {class: 'meta'}, h('strong', {text: f.project}), h('span', {class: 'tag', text: f.advisory}),
+      h('span', {class: 'severity ' + (['critical', 'high', 'medium', 'low'].includes(f.severity) ? f.severity : 'unknown'), text: f.severity === 'unknown' ? 'Unrated' : f.severity}),
+      h('span', {text: 'first seen ' + new Date(f.first_seen * 1000).toLocaleDateString()})),
+    h('h3', {text: f.title || 'Vulnerability in ' + f.package}),
+    h('p', {class: 'package', text: `${f.ecosystem} · ${f.package} ${f.version} · ${f.manifests.join(', ')}`}),
+    h('p', {text: f.fixed ? 'Fixed in ' + f.fixed + '. Nothing is updated automatically.' : 'No fixed version listed; see the advisory.'}),
+    h('div', {class: 'meta'}, externalLink('https://osv.dev/vulnerability/' + encodeURIComponent(f.advisory), 'View advisory'))))
+    : [h('div', {class: 'empty', text: !d ? 'Loading…' : !d.enabled ? 'Enable dependency checks to see findings here.' : query ? 'No findings match.' : d.completed ? 'No known vulnerabilities in the exact versions found.' : 'Waiting for the first check.'})]));
+  depsTick();
 }
 function repositoryLink(name, label) {
   return /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(name)

@@ -112,7 +112,7 @@ fn is_webhook(v: &str) -> bool {
         .iter().any(|p| v.starts_with(p)) && v.len() < 300 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"/:._-".contains(&b))
 }
 
-fn expand(path: &str) -> PathBuf {
+pub(crate) fn expand(path: &str) -> PathBuf {
     let mut out = String::new();
     let mut rest = path;
     while let Some(start) = rest.find('%') {

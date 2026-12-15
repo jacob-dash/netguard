@@ -3,6 +3,7 @@ mod block;
 mod capture;
 mod config;
 mod decode;
+mod deps;
 mod host;
 mod intel;
 mod keys;
@@ -42,6 +43,8 @@ pub struct Shared {
     pub repository_refresh: std::sync::atomic::AtomicBool,
     pub keys: RwLock<keys::Health>,
     pub keys_refresh: std::sync::atomic::AtomicBool,
+    pub deps: RwLock<deps::State>,
+    pub deps_refresh: std::sync::atomic::AtomicBool,
     pub names: RwLock<names::Names>,
     /// Live packet capture; off until started from the dashboard.
     pub capture: capture::Capture,
@@ -74,6 +77,8 @@ USAGE:
     netguard open [--config <file>]    open the dashboard of a running netguard as an app window
     netguard check [--config <file>]   validate the config and list its rules
     netguard keys [--config <file>]    check every API key once and print the verdicts (never the keys)
+    netguard deps [--config <file>]    scan project dependencies once ([deps] section), print the findings and
+                                       tell new ones the same way the running copy does
     netguard unblock [--config <file>] remove every Windows Firewall block netguard created (run as Administrator)
     netguard https-remove [--config <file>]  undo the https setup: hosts-file line and trusted certificate (run as Administrator)
 
@@ -93,6 +98,7 @@ fn main() {
         None | Some("run") => run(cfg_path),
         Some("check") => check(cfg_path),
         Some("keys") => config::load(&cfg_path).or_else(|_| Ok::<_, String>(config::Config::default())).map(|cfg| keys::check_once(&cfg.keys)),
+        Some("deps") => config::load(&cfg_path).and_then(|cfg| deps::check_once(&cfg)),
         Some("open") => config::load(&cfg_path).map(|cfg| {
             let s = &cfg.settings;
             open_window(&tls::ready_url(&s.hostname, &s.https_listen, &data_dir(&s.database)).unwrap_or_else(|| plain_url(&s.listen)))
@@ -148,6 +154,8 @@ fn run(cfg_path: PathBuf) -> Result<(), String> {
         repository_refresh: std::sync::atomic::AtomicBool::new(false),
         keys: RwLock::new(keys::Health::default()),
         keys_refresh: std::sync::atomic::AtomicBool::new(false),
+        deps: RwLock::new(deps::State::default()),
+        deps_refresh: std::sync::atomic::AtomicBool::new(false),
         names: RwLock::new(names::Names::default()),
         capture: capture::Capture::default(),
     });
@@ -161,6 +169,7 @@ fn run(cfg_path: PathBuf) -> Result<(), String> {
     threats::start(shared.clone(), data_dir(&cfg.settings.database).join("netguard-threats.json"));
     repositories::start(shared.clone(), data_dir(&cfg.settings.database).join("netguard-repositories.json"));
     keys::start(shared.clone());
+    deps::start(shared.clone());
     host::start(shared.clone());
     names::start(shared.clone());
 
