@@ -83,6 +83,8 @@ USAGE:
     netguard keys [--config <file>]    check every API key once and print the verdicts (never the keys)
     netguard deps [--config <file>]    scan project dependencies once ([deps] section), print the findings and
                                        tell new ones the same way the running copy does
+    netguard compact [--config <file>] fold old connections into daily summaries and shrink the database file
+                                       (stop netguard first)
     netguard unblock [--config <file>] remove every Windows Firewall block netguard created (run as Administrator)
     netguard https-remove [--config <file>]  undo the https setup: hosts-file line and trusted certificate (run as Administrator)
 
@@ -103,6 +105,7 @@ fn main() {
         Some("check") => check(cfg_path),
         Some("keys") => config::load(&cfg_path).or_else(|_| Ok::<_, String>(config::Config::default())).map(|cfg| keys::check_once(&cfg.keys)),
         Some("deps") => config::load(&cfg_path).and_then(|cfg| deps::check_once(&cfg)),
+        Some("compact") => compact(cfg_path),
         Some("open") => config::load(&cfg_path).map(|cfg| {
             let s = &cfg.settings;
             open_window(&tls::ready_url(&s.hostname, &s.https_listen, &data_dir(&s.database)).unwrap_or_else(|| plain_url(&s.listen)))
@@ -179,6 +182,7 @@ fn run(cfg_path: PathBuf) -> Result<(), String> {
     deps::start(shared.clone());
     host::start(shared.clone());
     names::start(shared.clone());
+    history::start(shared.clone());
 
     let enabled = rules.iter().filter(|r| r.enabled).count();
     println!("netguard is watching connections, autostart entries and Defender ({enabled} rules active)");
@@ -269,6 +273,25 @@ fn check(cfg_path: PathBuf) -> Result<(), String> {
             if r.description.is_empty() { String::new() } else { format!(" - {}", r.description) }
         );
     }
+    Ok(())
+}
+
+/// Do at once what the running copy does bit by bit, and give the freed space back to the disk.
+fn compact(cfg_path: PathBuf) -> Result<(), String> {
+    let (cfg, _) = load(&cfg_path)?;
+    let path = &cfg.settings.database;
+    let mb = || std::fs::metadata(path).map(|m| m.len() / 1_000_000).unwrap_or(0);
+    let (before, begun) = (mb(), std::time::Instant::now());
+    let fail = |e: rusqlite::Error| format!("cannot compact {path}: {e}");
+    let db = store::Store::open(path).map_err(fail)?;
+    let beacons = db.fold_old_beacons().map_err(fail)?;
+    let mut hours = 0;
+    while db.fold_hour(now() - cfg.settings.detail_hours as i64 * 3600).map_err(fail)? {
+        hours += 1;
+    }
+    db.shrink().map_err(fail)?;
+    drop(db);
+    println!("{path}: {before} MB -> {} MB in {} s ({beacons} repeated check-in alerts and {hours} hours of connections folded)", mb(), begun.elapsed().as_secs());
     Ok(())
 }
 

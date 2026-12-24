@@ -94,6 +94,12 @@ impl Store {
                aliases TEXT NOT NULL, manifests TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
                notified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project, package, advisory));
              CREATE TABLE IF NOT EXISTS osv_cache(id TEXT PRIMARY KEY, modified TEXT NOT NULL, body TEXT NOT NULL, fetched INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS programs(id INTEGER PRIMARY KEY, process TEXT NOT NULL, exe TEXT NOT NULL, UNIQUE(process, exe));
+             CREATE TABLE IF NOT EXISTS conn_days(
+               day INTEGER NOT NULL, program INTEGER NOT NULL, remote_ip TEXT NOT NULL, remote_port INTEGER NOT NULL,
+               direction TEXT NOT NULL, scope TEXT NOT NULL, proto TEXT NOT NULL, flag TEXT NOT NULL, n INTEGER NOT NULL, secs INTEGER NOT NULL,
+               PRIMARY KEY(day, program, remote_ip, remote_port, direction, proto, flag)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS conn_hours(hour INTEGER PRIMARY KEY, n INTEGER NOT NULL, flagged INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS beacons(
                owner TEXT NOT NULL, dest TEXT NOT NULL, port INTEGER NOT NULL, every REAL NOT NULL,
                first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, hits INTEGER NOT NULL, PRIMARY KEY(owner, dest, port)) WITHOUT ROWID;",
@@ -370,11 +376,19 @@ impl Store {
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     }
 
+    /// Rewrite the file without the space deleted rows left behind. Needs room for a second copy while it runs.
+    pub fn shrink(&self) -> R<()> {
+        self.db.execute_batch("VACUUM; ANALYZE; PRAGMA wal_checkpoint(TRUNCATE);")
+    }
+
     pub fn prune(&self, before: i64) -> R<()> {
         self.db.execute("DELETE FROM connections WHERE started < ?1 AND ended IS NOT NULL", [before])?;
         self.db.execute("DELETE FROM alerts WHERE last_ts < ?1", [before])?;
         self.db.execute("DELETE FROM throughput WHERE ts < ?1", [before])?;
+        self.db.execute("DELETE FROM conn_days WHERE day + 86400 <= ?1", [before])?;
+        self.db.execute("DELETE FROM conn_hours WHERE hour < ?1", [before])?;
         self.db.execute("DELETE FROM beacons WHERE last_seen < ?1", [before])?;
+        self.db.execute("DELETE FROM programs WHERE id NOT IN (SELECT DISTINCT program FROM conn_days)", [])?;
         self.db.execute("DELETE FROM hostnames WHERE ip NOT IN (SELECT ip FROM hostnames ORDER BY ts DESC LIMIT 20000)", [])?;
         Ok(())
     }

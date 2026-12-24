@@ -5,6 +5,7 @@
 listen = "127.0.0.1:7878"     # dashboard address; keep it on loopback
 database = "netguard.db"
 poll_ms = 1000                # how often the connection table is sampled
+detail_hours = 48             # connections older than this are kept as daily summaries (at least 26)
 retention_days = 14           # history kept in the database
 alert_cooldown_secs = 600     # repeat hits of the same alert within this window are counted, not re-raised
 open_window = true            # open the dashboard as an app window on start (not when run as Administrator: use "netguard open")

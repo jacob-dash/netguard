@@ -51,6 +51,12 @@ open issues, protection status, live traffic, and repositories with findings.
 Executable paths and process IDs stay inside Netguard. Blocking, trusting, and packet
 capture remain on Netguard's own dashboard, which the panel links to.
 
+## How long connections are kept
+
+Single connections are kept for `detail_hours` (48). Older ones are folded into daily
+totals per program and address, up to `retention_days`. Space freed this way is reused;
+`netguard compact`, with Netguard stopped, also shrinks the file.
+
 ## Running standalone
 
 ```text
@@ -58,6 +64,7 @@ netguard [run] [--config <file>]          monitor traffic and serve the dashboar
 netguard open [--config <file>]           open the running dashboard as an app window
 netguard check [--config <file>]          validate the config and list its rules
 netguard deps [--config <file>]           scan local project dependencies once and tell new findings
+netguard compact [--config <file>]        fold old connections and shrink the database (stop Netguard first)
 netguard unblock [--config <file>]        remove every firewall block Netguard created (Administrator)
 netguard https-remove [--config <file>]   undo the local HTTPS setup (Administrator)
 ```

@@ -1,9 +1,42 @@
-//! Looking back: the alert review and the dashboard's figures for a time window.
+//! Looking back: the alert review, the dashboard's figures for a time window, and folding old connections into
+//! daily summaries so the database stays small.
+//!
+//! Every connection is kept one by one for `detail_hours`. After that an hour at a time is folded into
+//! `conn_days` (who talked to what, per day) and `conn_hours` (how many, per hour) in the same transaction that
+//! deletes the single rows, so a connection is always counted exactly once.
 
 use crate::store::{R, Store};
+use crate::{Shared, now};
 use rusqlite::{OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+const HOUR: i64 = 3600;
+const DAY: i64 = 86_400;
+/// Fold what is due every ten minutes, an hour of connections at a time with a rest in between: the monitor writes
+/// through the same connection.
+pub fn start(shared: Arc<Shared>) {
+    std::thread::spawn(move || {
+        let _ = shared.db.lock().unwrap().fold_old_beacons();
+        loop {
+            let keep = shared.cfg.read().unwrap().settings.detail_hours as i64 * HOUR;
+            loop {
+                let more = shared.db.lock().unwrap().fold_hour(now() - keep);
+                match more {
+                    Ok(true) => std::thread::sleep(Duration::from_millis(300)),
+                    Ok(false) => break,
+                    Err(e) => {
+                        eprintln!("cannot fold old connections: {e}");
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(600));
+        }
+    });
+}
 
 /// One alert as stored.
 struct Alert {
@@ -198,10 +231,68 @@ impl Store {
         Ok(json!({"total": total, "new": new, "newest": newest}))
     }
 
+    /// Earlier versions raised one alert per program, address and port. Fold the routine ones into one alert per
+    /// program, keeping every destination in the check-in list. Returns how many alerts went away.
+    pub fn fold_old_beacons(&self) -> R<usize> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE old_beacons AS SELECT id, COALESCE(exe, process) AS owner, remote_ip, remote_port, ts, last_ts, count, acked
+               FROM alerts WHERE rule='beaconing' AND severity='low' AND owner IS NULL;
+             INSERT INTO beacons(owner,dest,port,every,first_seen,last_seen,hits)
+               SELECT o.owner, COALESCE(h.name, o.remote_ip) AS dest, o.remote_port, 0, MIN(o.ts), MAX(o.last_ts), SUM(o.count)
+               FROM old_beacons o LEFT JOIN hostnames h ON h.ip=o.remote_ip WHERE true GROUP BY 1, 2, 3
+               ON CONFLICT(owner,dest,port) DO UPDATE SET first_seen=MIN(first_seen,excluded.first_seen), hits=hits+excluded.hits;
+             CREATE TEMP TABLE kept AS SELECT owner, MAX(id) AS id, MIN(ts) AS ts, SUM(count) AS count, MIN(acked) AS acked FROM old_beacons GROUP BY owner;
+             UPDATE alerts SET owner=k.owner, ts=k.ts, count=k.count, acked=k.acked FROM kept k WHERE alerts.id=k.id;",
+        )?;
+        let gone = tx.execute("DELETE FROM alerts WHERE id IN (SELECT id FROM old_beacons) AND id NOT IN (SELECT id FROM kept)", [])?;
+        tx.execute_batch("DROP TABLE old_beacons; DROP TABLE kept;")?;
+        tx.commit()?;
+        Ok(gone)
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // Folding old connections
+
+    /// Fold the oldest hour that lies wholly before `before`. False when there is nothing left to fold.
+    /// Connections still open stay as they are until they close.
+    pub fn fold_hour(&self, before: i64) -> R<bool> {
+        let before = before / HOUR * HOUR;
+        let oldest: Option<i64> = self
+            .db
+            .query_row("SELECT started FROM connections WHERE started < ?1 AND ended IS NOT NULL ORDER BY started LIMIT 1", [before], |r| r.get(0))
+            .optional()?;
+        let Some(oldest) = oldest else { return Ok(false) };
+        let hour = oldest / HOUR * HOUR;
+        let range = "started >= ?1 AND started < ?1 + 3600 AND ended IS NOT NULL";
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(&format!("INSERT OR IGNORE INTO programs(process, exe) SELECT DISTINCT process, COALESCE(exe,'') FROM connections WHERE {range}"), [hour])?;
+        tx.execute(
+            &format!(
+                "INSERT INTO conn_days(day,program,remote_ip,remote_port,direction,scope,proto,flag,n,secs)
+                 SELECT ?1/86400*86400, p.id, c.remote_ip, c.remote_port, c.direction, c.scope, c.proto, COALESCE(c.flag,''), COUNT(*), SUM(c.ended-c.started)
+                 FROM connections c JOIN programs p ON p.process=c.process AND p.exe=COALESCE(c.exe,'') WHERE {range} GROUP BY 2,3,4,5,7,8
+                 ON CONFLICT(day,program,remote_ip,remote_port,direction,proto,flag) DO UPDATE SET n=n+excluded.n, secs=secs+excluded.secs"
+            ),
+            [hour],
+        )?;
+        tx.execute(
+            &format!(
+                "INSERT INTO conn_hours(hour,n,flagged) SELECT ?1, COUNT(*), COALESCE(SUM(flag IS NOT NULL),0) FROM connections WHERE {range} AND direction='out'
+                 ON CONFLICT(hour) DO UPDATE SET n=n+excluded.n, flagged=flagged+excluded.flagged"
+            ),
+            [hour],
+        )?;
+        tx.execute(&format!("DELETE FROM connections WHERE {range}"), [hour])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     // -----------------------------------------------------------------------------------------------------
     // Figures for a time window
 
-    /// The dashboard's figures since a moment, in buckets of `bucket` seconds.
+    /// The dashboard's figures since a moment, in buckets of `bucket` seconds. Summaries of whole days fill in what
+    /// is no longer kept one by one, so the lists of a week can include a few hours before it.
     pub fn analytics(&self, since: i64, bucket: i64) -> R<Value> {
         #[derive(Default)]
         struct Program {
@@ -270,6 +361,26 @@ impl Store {
             total += 1;
             total_flagged += flagged;
         }
+        let mut q = self.db.prepare(
+            "SELECT p.process, d.remote_ip, d.remote_port, d.scope, d.flag!='', d.n FROM conn_days d JOIN programs p ON p.id=d.program
+             WHERE d.day >= ?1 AND d.direction='out'",
+        )?;
+        let mut rows = q.query([since / DAY * DAY])?;
+        while let Some(r) = rows.next()? {
+            let n = r.get::<_, i64>(5)?;
+            add(r.get_ref(0)?.as_str()?, r.get_ref(1)?.as_str()?, r.get(2)?, r.get_ref(3)?.as_str()? == "private", r.get::<_, i64>(4)? * n, n);
+        }
+        let mut q = self.db.prepare("SELECT hour, n, flagged FROM conn_hours WHERE hour >= ?1")?;
+        let mut rows = q.query([since])?;
+        while let Some(r) = rows.next()? {
+            let (n, flagged) = (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?);
+            let b = buckets.entry(r.get::<_, i64>(0)? / bucket * bucket).or_default();
+            b.0 += n;
+            b.1 += flagged;
+            total += n;
+            total_flagged += flagged;
+        }
+
         // Samples are 10 s wide; divide by the seconds actually sampled so partial buckets are not understated.
         let mut q = self.db.prepare(
             "SELECT (ts/?1)*?1 AS b, SUM(rx)*1.0/(COUNT(*)*10), SUM(tx)*1.0/(COUNT(*)*10)
@@ -342,7 +453,7 @@ pub struct Contact {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{NewAlert};
+    use crate::store::{NewAlert, NewConn};
 
     fn alert(db: &Store, ts: i64, rule: &str, severity: &str, exe: &str, ip: &str) -> i64 {
         db.insert_alert(&NewAlert {
@@ -421,5 +532,65 @@ mod tests {
         assert!(!db.note_beacon("node.exe", "new.example", 443, 60.0, 1, 6).unwrap());
         db.reopen_beacons("node.exe").unwrap();
         assert_eq!(db.review(0, 0).unwrap().routine, 1);
+    }
+
+    fn conn(db: &Store, started: i64, process: &str, ip: &str, port: u16, flag: Option<&str>) {
+        let id = db
+            .insert_conn(&NewConn {
+                started, pid: 1, process, exe: None, direction: "out", scope: "public", local_port: 1, remote_ip: ip, remote_port: port, flag, proto: "tcp",
+            })
+            .unwrap();
+        db.close_conn(id, started + 5).unwrap();
+    }
+
+    #[test]
+    fn folding_changes_no_figure() {
+        let db = Store::open(":memory:").unwrap();
+        let day = 20_000 * DAY;
+        for i in 0..2_000i64 {
+            conn(&db, day + i * 97, ["a.exe", "b.exe", "c.exe"][i as usize % 3], &format!("203.0.113.{}", i % 50), [443, 80][i as usize % 2], (i % 10 == 0).then_some("beaconing"));
+        }
+        let before = db.analytics(day, 10_800).unwrap();
+        let cut = day + 40 * HOUR;
+        let mut hours = 0;
+        while db.fold_hour(cut + 7).unwrap() {
+            hours += 1;
+        }
+        assert_eq!(hours, 40);
+        assert_eq!(db.analytics(day, 10_800).unwrap(), before);
+        let left: i64 = db.db.query_row("SELECT MIN(started) FROM connections", [], |r| r.get(0)).unwrap();
+        assert!(left >= cut);
+    }
+
+    #[test]
+    fn an_open_connection_is_not_folded_and_does_not_block_the_rest() {
+        let db = Store::open(":memory:").unwrap();
+        let day = 20_000 * DAY;
+        let open = db
+            .insert_conn(&NewConn { started: day, pid: 1, process: "a.exe", exe: None, direction: "out", scope: "public", local_port: 1, remote_ip: "203.0.113.1", remote_port: 443, flag: None, proto: "tcp" })
+            .unwrap();
+        conn(&db, day + 10, "a.exe", "203.0.113.1", 443, None);
+        assert!(db.fold_hour(day + DAY).unwrap());
+        assert!(!db.fold_hour(day + DAY).unwrap());
+        db.close_conn(open, day + 9 * HOUR).unwrap();
+        assert!(db.fold_hour(day + DAY).unwrap());
+        assert_eq!(db.analytics(day, HOUR).unwrap()["stats"]["connections"], 2);
+    }
+
+    #[test]
+    fn old_beacon_alerts_fold_without_losing_a_destination() {
+        let db = Store::open(":memory:").unwrap();
+        for i in 0..100 {
+            alert(&db, 1_000 + i, "beaconing", "low", r"C:\x\node.exe", &format!("203.0.113.{}", i % 20));
+        }
+        alert(&db, 1_500, "beaconing", "medium", r"C:\x\odd.exe", "198.51.100.1");
+        db.save_host("203.0.113.3", "api.example.com", 1).unwrap();
+        assert_eq!(db.fold_old_beacons().unwrap(), 99);
+        let b = db.beacons_of(r"C:\x\node.exe", 1_010).unwrap();
+        assert_eq!((b["total"].as_i64(), b["new"].as_i64()), (Some(20), Some(10)));
+        assert!(b["newest"].as_array().unwrap().iter().any(|d| d["dest"] == "api.example.com"));
+        let r = db.review(0, 0).unwrap();
+        assert_eq!((r.open.len(), r.routine), (1, 1)); // the medium one is untouched
+        assert_eq!(db.fold_old_beacons().unwrap(), 0);
     }
 }

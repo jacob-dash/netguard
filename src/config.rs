@@ -23,6 +23,8 @@ pub struct Settings {
     pub database: String,
     pub poll_ms: u64,
     pub retention_days: u32,
+    /// How long connections are kept one by one; older ones are kept as daily summaries.
+    pub detail_hours: u32,
     pub alert_cooldown_secs: i64,
     pub open_window: bool,
     /// Short name the dashboard answers to over https, e.g. "firewall" for https://firewall/. Empty turns https off.
@@ -37,6 +39,7 @@ impl Default for Settings {
             database: "netguard.db".into(),
             poll_ms: 1000,
             retention_days: 14,
+            detail_hours: 48,
             alert_cooldown_secs: 600,
             open_window: true,
             hostname: "firewall".into(),
@@ -221,6 +224,9 @@ pub fn load(path: &Path) -> Result<Config, String> {
     let cfg: Config = toml::from_str(&text).map_err(|e| e.to_string())?;
     if cfg.settings.poll_ms < 100 {
         return Err("settings.poll_ms must be at least 100".into());
+    }
+    if cfg.settings.detail_hours < 26 {
+        return Err("settings.detail_hours must be at least 26: the 24-hour view needs them".into());
     }
     if !cfg.settings.hostname.is_empty() {
         if !crate::tls::valid_name(&cfg.settings.hostname) {
