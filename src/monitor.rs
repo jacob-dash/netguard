@@ -3,20 +3,22 @@ use crate::config::{self, Config};
 use crate::rules::{self, Action, ConnInfo, Rule, Scope, Severity};
 use crate::sigs::{self, SigReq};
 use crate::store::NewConn;
+use crate::win::{self, Process, TICKS_PER_SEC, TcpKind, Ticks};
 use crate::{Shared, block, now};
-use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState, get_sockets_info};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
-use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const LEARNING_SECS: i64 = 120;
 const SAMPLE_SECS: i64 = 10;
 /// First port of the range Windows hands out for temporary sockets.
 const EPHEMERAL: u16 = 49152;
+/// A UDP flow with nothing sent for this long is over.
+const UDP_IDLE_SECS: i64 = 60;
+const BEACON_QUIET: i64 = crate::alerts::LONGEST_QUIET;
 
 #[derive(Clone, Serialize)]
 pub struct ConnView {
@@ -31,13 +33,51 @@ pub struct ConnView {
     pub started: i64,
     pub flag: Option<String>,
     pub severity: Option<Severity>,
+    /// "tcp" or "udp".
+    pub proto: &'static str,
 }
 
-type Key = (u32, u16, IpAddr, u16);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    udp: bool,
+    pid: u32,
+    local_port: u16,
+    remote: IpAddr,
+    remote_port: u16,
+}
 
 struct Active {
     db_id: i64,
     view: ConnView,
+    /// UDP only: when the flow was last known to be in use.
+    used: i64,
+}
+
+/// The program behind a connection.
+#[derive(Clone, Default)]
+struct Owner {
+    name: String,
+    exe: Option<String>,
+    /// What it runs, for interpreters: node.exe says nothing, its script does.
+    script: Option<String>,
+}
+
+struct KnownProcess {
+    owner: Owner,
+    created: Ticks,
+    /// Last moment this process was seen to exist: up to then the id is certainly its own.
+    alive: Ticks,
+}
+
+/// Contacts of one program with one address and port.
+#[derive(Default)]
+struct Contacts {
+    times: Vec<i64>,
+    /// Hits not yet added to the check-in list, and when they last were.
+    hits: i64,
+    noted: i64,
+    /// The program's signature was being checked at an earlier contact.
+    waited: bool,
 }
 
 pub struct Monitor {
@@ -46,13 +86,13 @@ pub struct Monitor {
     cfg_mtime: Option<SystemTime>,
     cfg: Config,
     rules: Vec<Rule>,
-    networks: Option<Networks>,
-    sys: System,
-    procs: HashMap<u32, (String, Option<String>)>,
+    procs: HashMap<u32, KnownProcess>,
     active: HashMap<Key, Active>,
     listeners: HashSet<(u32, u16)>,
-    /// (program, address, port) -> recent connection start times, for beacon detection.
-    contacts: HashMap<String, Vec<i64>>,
+    /// (program and script, address, port) -> recent contacts, for beacon detection.
+    contacts: HashMap<String, Contacts>,
+    /// Which load of the threat list open connections were last checked against.
+    intel_checked: u64,
     learning_until: i64,
 }
 
@@ -74,51 +114,37 @@ impl Monitor {
     pub fn new(shared: Arc<Shared>, cfg_path: PathBuf, cfg: Config, rules: Vec<Rule>) -> Result<Monitor, String> {
         let fresh = shared.db.lock().unwrap().seen_count().unwrap_or(0) == 0;
         let cfg_mtime = mtime(&cfg_path);
-        let networks = Networks::new_with_refreshed_list().map_err(|e| format!("cannot read network adapters: {e}"))?;
         Ok(Monitor {
             shared,
             cfg_path,
             cfg_mtime,
             cfg,
             rules,
-            networks: Some(networks),
-            sys: System::new().map_err(|e| format!("cannot query processes: {e}"))?,
             procs: HashMap::new(),
             active: HashMap::new(),
             listeners: HashSet::new(),
             contacts: HashMap::new(),
+            intel_checked: 0,
             learning_until: if fresh { now() + LEARNING_SECS } else { 0 },
         })
     }
 
     pub fn run(mut self) -> ! {
-        let mut nets = self.networks.take().expect("run is called once");
+        let mut adapters = win::Adapters::default();
         let mut last_net = Instant::now();
-        let mut first_sample = true;
         let (mut acc_rx, mut acc_tx, mut acc_slot) = (0u64, 0u64, now() / SAMPLE_SECS);
         let mut last_prune = 0i64;
 
         loop {
+            let tick = Instant::now();
             self.reload_config();
             self.poll_connections();
+            self.recheck_intel(now());
 
-            // System-wide throughput. Virtual switches would double-count traffic already seen on the physical adapter.
-            nets.refresh(true);
+            // System-wide throughput.
+            let (rx, tx) = adapters.moved();
             let secs = last_net.elapsed().as_secs_f64().max(0.001);
             last_net = Instant::now();
-            let (mut rx, mut tx) = (0u64, 0u64);
-            for (name, data) in nets.iter() {
-                let n = name.to_string_lossy().to_lowercase();
-                if n.contains("loopback") || n.contains("vethernet") || n.contains("virtual") {
-                    continue;
-                }
-                rx += data.received();
-                tx += data.transmitted();
-            }
-            if first_sample {
-                first_sample = false;
-                (rx, tx) = (0, 0);
-            }
             let t = now();
             if t / SAMPLE_SECS != acc_slot {
                 let _ = self.shared.db.lock().unwrap().add_throughput(acc_slot * SAMPLE_SECS, acc_rx, acc_tx);
@@ -138,12 +164,11 @@ impl Monitor {
             if t - last_prune > 3600 {
                 last_prune = t;
                 let _ = self.shared.db.lock().unwrap().prune(t - self.cfg.settings.retention_days as i64 * 86400);
-                let keep = self.cfg.settings.alert_cooldown_secs;
-                self.shared.cooldown.lock().unwrap().retain(|_, (_, last)| t - *last <= keep);
-                self.contacts.retain(|_, times| times.last().is_some_and(|l| t - *l <= 2 * 3600));
+                self.shared.tidy_repeats(t);
+                self.contacts.retain(|_, c| c.times.last().is_some_and(|l| t - *l <= 2 * 3600));
             }
 
-            std::thread::sleep(Duration::from_millis(self.cfg.settings.poll_ms));
+            std::thread::sleep(Duration::from_millis(self.cfg.settings.poll_ms).saturating_sub(tick.elapsed()));
         }
     }
 
@@ -172,8 +197,8 @@ impl Monitor {
     }
 
     fn poll_connections(&mut self) {
-        let sockets = match get_sockets_info(AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6, ProtocolFlags::TCP) {
-            Ok(s) => s,
+        let rows = match win::tcp_table() {
+            Ok(r) => r,
             Err(e) => {
                 eprintln!("cannot read connection table: {e}");
                 return;
@@ -184,14 +209,10 @@ impl Monitor {
         // A connection whose local port has a listener was accepted, not initiated.
         let mut listening: HashSet<u16> = HashSet::new();
         let mut exposed: HashSet<(u32, u16)> = HashSet::new();
-        for s in &sockets {
-            if let ProtocolSocketInfo::Tcp(tcp) = &s.protocol_socket_info {
-                if tcp.state == TcpState::Listen {
-                    listening.insert(tcp.local_port);
-                    if !tcp.local_addr.is_loopback() {
-                        exposed.insert((s.associated_pids.first().copied().unwrap_or(0), tcp.local_port));
-                    }
-                }
+        for r in rows.iter().filter(|r| r.kind == TcpKind::Listening) {
+            listening.insert(r.local_port);
+            if !r.local.is_loopback() {
+                exposed.insert((r.pid, r.local_port));
             }
         }
         for &(pid, port) in &exposed {
@@ -202,36 +223,60 @@ impl Monitor {
         self.listeners.retain(|l| exposed.contains(l));
 
         let mut seen: HashSet<Key> = HashSet::new();
-        for s in &sockets {
-            let ProtocolSocketInfo::Tcp(tcp) = &s.protocol_socket_info else { continue };
-            if matches!(tcp.state, TcpState::Listen | TcpState::Closed | TcpState::TimeWait | TcpState::DeleteTcb | TcpState::Unknown) {
+        for r in rows.iter().filter(|r| matches!(r.kind, TcpKind::Open | TcpKind::Closing)) {
+            if r.remote.is_loopback() || r.remote.is_unspecified() || r.remote_port == 0 {
                 continue;
             }
-            let remote = tcp.remote_addr.to_canonical();
-            if remote.is_loopback() || remote.is_unspecified() || tcp.remote_port == 0 {
-                continue;
-            }
-            let pid = s.associated_pids.first().copied().unwrap_or(0);
-            let key: Key = (pid, tcp.local_port, remote, tcp.remote_port);
+            let key = Key { udp: false, pid: r.pid, local_port: r.local_port, remote: r.remote, remote_port: r.remote_port };
             if !seen.insert(key) || self.active.contains_key(&key) {
                 continue;
             }
-            let outbound = !listening.contains(&tcp.local_port);
-            self.on_new(key, outbound, t);
+            let owner = self.owner_of(r.pid, r.created);
+            self.on_new(key, !listening.contains(&r.local_port), t, owner);
         }
 
-        let gone: Vec<Key> = self.active.keys().filter(|k| !seen.contains(k)).copied().collect();
+        let gone: Vec<(Key, i64)> = self
+            .active
+            .iter()
+            .filter_map(|(k, a)| match k.udp {
+                false => (!seen.contains(k)).then_some((*k, t)),
+                true => (t - a.used > UDP_IDLE_SECS).then_some((*k, a.used)),
+            })
+            .collect();
         if !gone.is_empty() {
             let db = self.shared.db.lock().unwrap();
-            for k in gone {
+            for (k, ended) in gone {
                 if let Some(a) = self.active.remove(&k) {
-                    let _ = db.close_conn(a.db_id, t);
+                    let _ = db.close_conn(a.db_id, ended);
                 }
             }
-            drop(db);
-            // Forget process identities with no live connection so a reused PID is looked up afresh.
-            let live_pids: HashSet<u32> = self.active.keys().map(|k| k.0).collect();
-            self.procs.retain(|pid, _| live_pids.contains(pid));
+        }
+        let old = win::ticks_now() - 600 * TICKS_PER_SEC;
+        self.procs.retain(|_, p| p.alive > old);
+    }
+
+    /// Check open connections against a threat list that arrived after they were made.
+    fn recheck_intel(&mut self, t: i64) {
+        const RULE: &str = "known-c2";
+        let hits: Vec<(Key, String)> = {
+            let intel = self.shared.intel.read().unwrap();
+            if intel.generation == self.intel_checked {
+                return;
+            }
+            self.intel_checked = intel.generation;
+            self.active
+                .iter()
+                .filter(|(_, a)| a.view.flag.as_deref() != Some(RULE))
+                .filter_map(|(k, _)| Some((*k, intel.lookup(k.remote)?.to_string())))
+                .collect()
+        };
+        for (key, source) in hits {
+            let Some(a) = self.active.get_mut(&key) else { continue };
+            a.view.flag = Some(RULE.into());
+            a.view.severity = Some(Severity::High);
+            let _ = self.shared.db.lock().unwrap().flag_conn(a.db_id, RULE);
+            let v = a.view.clone();
+            self.shared.raise(crate::intel::c2_alert(&source, v.direction == "out", v.process, v.exe, v.pid, v.remote_ip, v.remote_port, Some(t - v.started)));
         }
     }
 
@@ -239,7 +284,7 @@ impl Monitor {
         if !self.cfg.detect.new_listener || pid == 0 || pid == 4 {
             return;
         }
-        let (process, exe) = self.process_of(pid);
+        let Owner { name: process, exe, .. } = self.owner_of(pid, win::ticks_now());
         let program = exe.clone().unwrap_or_else(|| process.clone()).to_lowercase();
         // Temporary ports change on every launch; remember "this program listens on temporary ports" once.
         let slot = if port >= EPHEMERAL { "ephemeral".to_string() } else { port.to_string() };
@@ -256,13 +301,15 @@ impl Monitor {
                 remote_port: 0,
                 message: format!("Started accepting connections from other machines on TCP port {port} for the first time"),
                 dedupe: format!("{program}|{slot}"),
+                owner: None,
+                quiet_for: None,
             });
         }
     }
 
-    fn on_new(&mut self, key: Key, outbound: bool, t: i64) {
-        let (pid, local_port, remote, remote_port) = key;
-        let (process, exe) = self.process_of(pid);
+    fn on_new(&mut self, key: Key, outbound: bool, t: i64, by: Owner) {
+        let Key { udp, pid, local_port, remote, remote_port } = key;
+        let Owner { name: process, exe, script } = by;
         let scope = rules::classify(remote);
         let ip_text = remote.to_string();
         let program = exe.clone().unwrap_or_else(|| process.clone());
@@ -279,17 +326,18 @@ impl Monitor {
             remote_port,
             message,
             dedupe: dedupe.into(),
+            owner: None,
+            quiet_for: None,
         };
         let mut hits: Vec<Alert> = Vec::new();
 
         // Known command-and-control address: either direction counts.
         if let Some(source) = self.shared.intel.read().unwrap().lookup(remote) {
-            let dir = if outbound { "Connected to" } else { "Accepted a connection from" };
-            hits.push(alert("known-c2", Severity::High, "flagged".into(), format!("{dir} an address on a malware command-and-control blocklist ({source})"), &per_conn));
+            hits.push(crate::intel::c2_alert(source, outbound, process.clone(), exe.clone(), pid, ip_text.clone(), remote_port, None));
         }
 
         if outbound {
-            let info = ConnInfo { process: &process, exe: exe.as_deref(), remote_ip: remote, remote_port, scope };
+            let info = ConnInfo { process: &process, exe: exe.as_deref(), remote_ip: remote, remote_port, scope, udp };
             let matched: Vec<Rule> = self.rules.iter().filter(|r| r.matches(&info)).cloned().collect();
             for r in matched {
                 let action = match r.action {
@@ -316,26 +364,11 @@ impl Monitor {
             }
 
             if self.cfg.detect.beaconing {
-                let times = self.contacts.entry(per_conn.clone()).or_default();
-                if times.last() != Some(&t) {
-                    times.push(t);
-                    if times.len() > 8 {
-                        times.remove(0);
-                    }
-                }
-                if let Some(every) = beacon_interval(times) {
-                    // A validly signed program polling on a timer is usually telemetry or sync; anything else is worth a look.
-                    let signed = exe.as_ref().and_then(|e| self.shared.sigs.lock().unwrap().get(&e.to_lowercase()).map(|s| s.trusted())).unwrap_or(false);
-                    let severity = if signed { Severity::Low } else { Severity::Medium };
-                    let pace = if every < 90.0 { format!("{every:.0} seconds") } else { format!("{:.1} minutes", every / 60.0) };
-                    hits.push(alert(
-                        "beaconing",
-                        severity,
-                        "flagged".into(),
-                        format!("Reconnects to this address every {pace} like clockwork. Remote-access tools check in with their controller this way; so do some updaters and sync clients"),
-                        &per_conn,
-                    ));
-                }
+                hits.extend(self.beacon(&program, &process, exe.as_ref(), script.as_deref(), &ip_text, remote_port, t).map(|b| Alert {
+                    owner: Some(b.owner),
+                    quiet_for: Some(BEACON_QUIET),
+                    ..alert("beaconing", b.severity, "flagged".into(), b.message, &b.dedupe)
+                }));
             }
         }
 
@@ -352,6 +385,7 @@ impl Monitor {
             started: t,
             flag: top.map(|h| h.rule.clone()),
             severity: top.map(|h| h.severity),
+            proto: if udp { "udp" } else { "tcp" },
         };
 
         let db_id = self
@@ -370,13 +404,78 @@ impl Monitor {
                 remote_ip: &ip_text,
                 remote_port,
                 flag: view.flag.as_deref(),
+                proto: view.proto,
             })
             .unwrap_or(0);
 
         for h in hits {
             self.shared.raise(h);
         }
-        self.active.insert(key, Active { db_id, view });
+        self.active.insert(key, Active { db_id, view, used: t });
+    }
+
+    /// Note a contact, and say what to tell when this program contacts this address on a timer.
+    ///
+    /// A signed program that polls a hundred sites is one alert with a list, because a hundred alerts would hide
+    /// everything else. What would be hidden in such a list gets its own alert: every unsigned program, and
+    /// every interpreter running something from a place nobody installs to.
+    fn beacon(&mut self, program: &str, process: &str, exe: Option<&String>, script: Option<&str>, ip: &str, port: u16, t: i64) -> Option<Beacon> {
+        let owner = match script {
+            Some(s) => format!("{program} running {s}"),
+            None => program.to_string(),
+        };
+        let c = self.contacts.entry(format!("{owner}|{ip}|{port}")).or_default();
+        if c.times.last() != Some(&t) {
+            c.times.push(t);
+            if c.times.len() > 8 {
+                c.times.remove(0);
+            }
+        }
+        let every = beacon_interval(&c.times)?;
+        c.hits += 1;
+        let host = self.shared.names.read().unwrap().hosts.get(ip).cloned();
+        let dest = host.as_deref().unwrap_or(ip);
+        if t - c.noted >= 600 {
+            let db = self.shared.db.lock().unwrap();
+            if db.note_beacon(&owner, dest, port, every, c.hits, t).unwrap_or(false) {
+                let _ = db.reopen_beacons(&owner); // reviewed was the list without this one
+            }
+            drop(db);
+            (c.hits, c.noted) = (0, t);
+        }
+
+        // A validly signed program polling on a timer is usually telemetry or sync; anything else is worth a look.
+        let signature = exe.and_then(|e| self.shared.sigs.lock().unwrap().get(&e.to_lowercase()).map(|s| (s.trusted(), s.status == "Checking")));
+        if signature.is_some_and(|(_, checking)| checking) && !std::mem::replace(&mut c.waited, true) {
+            // The next contact comes soon enough, with the verdict in. Only once: a program that touches its own file
+            // before every contact is always being checked.
+            return None;
+        }
+        let signed = signature.is_some_and(|(trusted, _)| trusted);
+        let interpreter = win::is_host(process);
+        let odd = if !signed {
+            Some("")
+        } else if interpreter && script.is_some_and(from_odd_place) {
+            Some(" It is a script run from a temporary or shared place, or given on the command line.")
+        } else {
+            None
+        };
+        let pace = if every < 90.0 { format!("{every:.0} seconds") } else { format!("{:.1} minutes", every / 60.0) };
+        let what = script.map(|s| format!("{s} reconnects")).unwrap_or_else(|| "Reconnects".into());
+        Some(match odd {
+            Some(why) => Beacon {
+                severity: Severity::Medium,
+                message: format!("{what} to {dest} every {pace} like clockwork.{why} Remote-access tools check in with their controller this way; so do some updaters and sync clients"),
+                dedupe: format!("{owner}|{dest}|{port}"),
+                owner,
+            },
+            None => Beacon {
+                severity: Severity::Low,
+                message: format!("{what} to one or more addresses on a timer, the first seen being {dest} every {pace}. Usual for updaters, sync clients and feed readers. The details list every address"),
+                dedupe: format!("{owner}|all"),
+                owner,
+            },
+        })
     }
 
     /// Apply a block rule. Returns the outcome text stored with the alert.
@@ -397,26 +496,52 @@ impl Monitor {
         }
     }
 
-    fn process_of(&mut self, pid: u32) -> (String, Option<String>) {
+    /// The program that had this process id at that moment. Ids are reused within moments of a program exiting, and
+    /// connections outlive their program: a program that started later is never named, "(exited)" is.
+    fn owner_of(&mut self, pid: u32, at: Ticks) -> Owner {
         if pid == 0 || pid == 4 {
-            return ("System".into(), None);
+            return Owner { name: "System".into(), ..Owner::default() };
         }
-        if let Some(p) = self.procs.get(&pid) {
-            return p.clone();
+        let now = win::ticks_now();
+        let at = if at == 0 { now } else { at };
+        if let Some(k) = self.procs.get(&pid).filter(|k| k.created <= at && at <= k.alive) {
+            return k.owner.clone();
         }
-        let spid = Pid::from_u32(pid);
-        self.sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[spid]),
-            true,
-            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
-        );
-        let found = match self.sys.process(spid) {
-            Some(p) => (p.name().to_string_lossy().into_owned(), p.exe().map(|e| e.display().to_string()).filter(|e| !e.is_empty())),
-            None => ("(exited)".to_string(), None), // gone before we could look: connection outlived by its owner
+        let running = win::process(pid);
+        // Clocks of the two sources can differ by one timer step.
+        let step = TICKS_PER_SEC / 50;
+        let Some(found) = running.clone().filter(|p| p.created <= at + step) else {
+            return Owner { name: "(exited)".into(), ..Owner::default() };
         };
-        self.procs.insert(pid, found.clone());
-        found
+        let still_there = running.as_ref().is_some_and(|p: &Process| p.created == found.created);
+        if let Some(k) = self.procs.get_mut(&pid).filter(|k| k.created == found.created) {
+            if still_there {
+                k.alive = now;
+            }
+            return k.owner.clone();
+        }
+        let script = if still_there && win::is_host(&found.name) { win::script_of(pid) } else { None };
+        // What Windows says of a running program is exact; the trace's path can be on a drive we have no letter for.
+        let found = if still_there { running.unwrap_or(found) } else { found };
+        let owner = Owner { name: found.name, exe: found.exe, script };
+        if still_there {
+            self.procs.insert(pid, KnownProcess { owner: owner.clone(), created: found.created, alive: now });
+        }
+        owner
     }
+}
+
+struct Beacon {
+    severity: Severity,
+    message: String,
+    dedupe: String,
+    owner: String,
+}
+
+/// A script nobody installed there: temporary and shared folders, or no file at all.
+fn from_odd_place(script: &str) -> bool {
+    let s = script.to_lowercase();
+    s.starts_with("code given") || ["\\temp\\", "\\tmp\\", "\\downloads\\", "\\users\\public\\", "\\$recycle.bin\\"].iter().any(|d| s.contains(d))
 }
 
 fn mtime(path: &PathBuf) -> Option<SystemTime> {
@@ -425,7 +550,97 @@ fn mtime(path: &PathBuf) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests {
-    use super::beacon_interval;
+    use super::*;
+
+    const NODE: &str = r"C:\not here\node.exe";
+
+    fn monitor(shared: &Arc<Shared>) -> Monitor {
+        Monitor::new(shared.clone(), PathBuf::from("none.toml"), Config::default(), Vec::new()).unwrap()
+    }
+
+    fn alerts(shared: &Shared, rule: &str) -> Vec<serde_json::Value> {
+        shared.db.lock().unwrap().review(0, 0).unwrap().window.into_iter().filter(|a| a["rule"] == rule).collect()
+    }
+
+    fn by(exe: &str, script: Option<&str>) -> Owner {
+        Owner { name: win::file_name(exe).into(), exe: Some(exe.into()), script: script.map(Into::into) }
+    }
+
+    fn sign(shared: &Shared, exe: &str) {
+        let sig = sigs::Sig { stamp: String::new(), status: "Valid".into(), signer: "Someone".into(), hash: "-".into() };
+        shared.sigs.lock().unwrap().insert(exe.to_lowercase(), sig);
+    }
+
+    /// Eight contacts a minute apart with each address.
+    fn poll_hosts(m: &mut Monitor, owner: &Owner, hosts: std::ops::RangeInclusive<u8>, from: i64) {
+        for round in 0..8 {
+            for host in hosts.clone() {
+                let key = Key { udp: false, pid: 50, local_port: 50_000 + round as u16 * 300 + host as u16, remote: IpAddr::from([93, 184, 216, host]), remote_port: 443 };
+                m.on_new(key, true, from + round * 60, owner.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn one_program_polling_many_addresses_is_one_beacon_alert() {
+        let shared = Shared::for_test();
+        let mut m = monitor(&shared);
+        sign(&shared, NODE);
+        let feeds = by(NODE, Some(r"C:\apps\feeds\server.js"));
+        poll_hosts(&mut m, &feeds, 1..=40, 1_000);
+        let found = alerts(&shared, "beaconing");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["priority"], "routine");
+        // ...and none of the forty is lost.
+        assert_eq!(shared.db.lock().unwrap().beacons_of(found[0]["owner"].as_str().unwrap(), 0).unwrap()["total"], 40);
+    }
+
+    #[test]
+    fn a_beacon_worth_seeing_is_not_hidden_in_the_group() {
+        let shared = Shared::for_test();
+        let mut m = monitor(&shared);
+        sign(&shared, NODE);
+        poll_hosts(&mut m, &by(NODE, Some(r"C:\apps\feeds\server.js")), 1..=40, 1_000);
+        poll_hosts(&mut m, &by(NODE, Some(r"C:\Users\a\AppData\Local\Temp\x\run.js")), 50..=50, 1_000);
+        poll_hosts(&mut m, &by(NODE, Some(r"C:\apps\other\index.js")), 51..=51, 1_000); // another app: its own entry
+        poll_hosts(&mut m, &by(r"C:\x\unsigned.exe", None), 52..=53, 1_000);
+        let mut found: Vec<(String, String)> =
+            alerts(&shared, "beaconing").iter().map(|a| (a["process"].as_str().unwrap().to_string(), a["severity"].as_str().unwrap().to_string())).collect();
+        found.sort();
+        let e = |p: &str, s: &str| (p.to_string(), s.to_string());
+        assert_eq!(found, [e("node.exe", "low"), e("node.exe", "low"), e("node.exe", "medium"), e("unsigned.exe", "medium"), e("unsigned.exe", "medium")]);
+    }
+
+    #[test]
+    fn a_connection_older_than_the_threat_list_is_checked_against_it() {
+        let shared = Shared::for_test();
+        let mut m = monitor(&shared);
+        let key = Key { udp: false, pid: 50, local_port: 50_000, remote: IpAddr::from([93, 184, 216, 34]), remote_port: 443 };
+        m.on_new(key, true, 1_000, by(r"C:\x\evil.exe", None));
+        assert!(alerts(&shared, "known-c2").is_empty());
+        *shared.intel.write().unwrap() = crate::intel::Intel::from_text("test list", "93.184.216.34\n");
+        m.recheck_intel(1_005);
+        m.recheck_intel(1_006);
+        assert_eq!(alerts(&shared, "known-c2").len(), 1);
+        assert_eq!(m.active[&key].view.flag.as_deref(), Some("known-c2"));
+    }
+
+    #[test]
+    fn a_program_that_started_after_the_connection_is_not_blamed_for_it() {
+        let shared = Shared::for_test();
+        let mut m = monitor(&shared);
+        let before = win::ticks_now() - 3600 * TICKS_PER_SEC;
+        let mut child = std::process::Command::new("ping.exe").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        // The child was given an id that a program an hour ago had too.
+        let then = m.owner_of(child.id(), before);
+        let now = m.owner_of(child.id(), win::ticks_now() + TICKS_PER_SEC);
+        let then_again = m.owner_of(child.id(), before);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((then.name.as_str(), then_again.name.as_str()), ("(exited)", "(exited)"));
+        assert_eq!(now.name.to_lowercase(), "ping.exe");
+        assert!(now.exe.is_some());
+    }
 
     #[test]
     fn beacons() {

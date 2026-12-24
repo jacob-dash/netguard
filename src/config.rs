@@ -198,6 +198,9 @@ pub struct RuleDef {
     pub remote: Vec<String>,
     #[serde(default = "any")]
     pub scope: String,
+    /// Empty: TCP for rules with ports, both otherwise.
+    #[serde(default)]
+    pub proto: String,
 }
 
 fn yes() -> bool {

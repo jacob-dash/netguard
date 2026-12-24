@@ -181,6 +181,7 @@ kbd { font: 10px ui-monospace, "Cascadia Mono", Consolas, monospace; border: 1px
 .proto { display: inline-block; min-width: 40px; text-align: center; border-radius: 4px; padding: 0 5px; font-size: 10.5px; font-weight: 600; background: var(--wash2); color: var(--ink2); }
 .proto.TLS, .proto.QUIC { color: #7fb2f0; background: rgba(57,135,229,0.16); }
 .proto.DNS, .proto.mDNS, .proto.LLMNR { color: var(--warning); background: var(--warn-wash); }
+.checkins { max-height: 220px; overflow-y: auto; margin-top: 4px; }
 .proto.HTTP { color: var(--serious); background: rgba(236,131,90,0.15); }
 .cap-detail { flex: none; height: 47%; border-top: 1px solid var(--axis); display: flex; flex-direction: column; min-height: 0; }
 .cap-detail .dh { flex: none; display: flex; align-items: center; gap: 8px; padding: 5px 10px; border-bottom: 1px solid var(--grid); font-size: 12px; }
@@ -395,7 +396,7 @@ const SEV = {high: ['▲', 'High'], medium: ['◆', 'Medium'], low: ['●', 'Low
 const PRI = {now: ['▲', 'Review now'], look: ['◆', 'Worth a look'], routine: ['●', 'Routine']};
 const TITLES = {
   'known-c2': 'Contact with a known malware server', 'tampered-program': 'Program file modified after signing', 'untrusted-signature': 'Signed with an untrusted certificate',
-  'unsigned-program': 'Unsigned program went online', 'beaconing': 'Clockwork check-ins to one address', 'new-process': 'New program went online',
+  'unsigned-program': 'Unsigned program went online', 'beaconing': 'Clockwork check-ins', 'new-process': 'New program went online',
   'new-listener': 'Program opened a port to the network', 'autostart-added': 'New autostart entry', 'autostart-changed': 'Autostart entry changed',
   'service-added': 'New Windows service', 'service-changed': 'Windows service changed', 'defender-disabled': 'Defender protection switched off',
   'defender-exclusion-added': 'New Defender exclusion', 'firewall-disabled': 'Windows Firewall switched off', 'uac-disabled': 'User Account Control switched off',
@@ -431,6 +432,11 @@ function details(a) {
       h('a', {href: 'https://www.virustotal.com/gui/file/' + hash, target: '_blank', rel: 'noopener noreferrer', text: 'Look up on VirusTotal', style: 'margin-left:8px',
         title: 'Opens virustotal.com in your browser. Only this fingerprint is sent, never the file.'})) : null,
     a.remote_ip ? row('Destination', h('code', {text: addr(a)}), PORTS[a.remote_port] ? ` ${PORTS[a.remote_port]}` : '', a.host ? h('span', {title: HOST_NOTE, text: ` · ${a.host}`}) : null) : null,
+    a.owner && a.owner.includes(' running ') ? row('Runs', h('code', {text: a.owner.slice(a.owner.indexOf(' running ') + 9)})) : null,
+    a.checkins && a.checkins.total ? row('Checks in with', `${plural(a.checkins.total, 'address', 'addresses')}` + (a.checkins.new ? `, ${num(a.checkins.new)} new in the last day` : ''),
+      h('div', {class: 'checkins'}, ...a.checkins.newest.slice(0, 40).map(c => h('div', null, h('code', {text: `${c.dest}:${c.port}`}),
+        ` · ${c.every ? 'every ' + (c.every < 90 ? Math.round(c.every) + ' s' : (c.every / 60).toFixed(1) + ' min') + ' · ' : ''}first seen ${ago(c.first)}`)),
+        a.checkins.total > 40 ? h('div', {class: 'sub', text: `and ${num(a.checkins.total - 40)} older ones`}) : null)) : null,
     row('Seen', `First ${new Date(a.ts * 1000).toLocaleString()} · last ${new Date(a.last_ts * 1000).toLocaleString()} · ${plural(a.count, 'hit')}`),
   ].filter(Boolean).flat());
 }
@@ -1051,7 +1057,7 @@ function renderConns() {
     {name: 'PID', cls: 'num', get: c => c.pid},
     {name: '', get: c => c.direction === 'out' ? '→ out' : '← in'},
     {name: 'Remote address', cls: 'mono', get: c => c.host || c.remote_ip, title: c => c.host ? c.remote_ip + ' — ' + HOST_NOTE : ''},
-    {name: 'Port', cls: 'num', get: c => c.remote_port, title: c => PORTS[c.remote_port] || ''},
+    {name: 'Port', cls: 'num', get: c => c.remote_port + (c.proto === 'udp' ? ' UDP' : ''), title: c => PORTS[c.remote_port] || ''},
     {name: 'Network', get: c => c.scope === 'public' ? 'Internet' : 'LAN'},
     {name: 'Open', cls: 'num', get: c => age(data.now - c.started)},
     {name: 'Flag', get: c => c.flag ? h('span', {class: 'sev ' + c.severity}, h('i', {text: (SEV[c.severity] || SEV.low)[0]}), c.flag) : ''},

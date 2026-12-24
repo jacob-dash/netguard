@@ -162,6 +162,8 @@ fn check(shared: &Shared, batch: Vec<SigReq>) {
             remote_port: req.remote_port,
             message,
             dedupe: if replaced { format!("{key}|{}", sig.hash) } else { key },
+            owner: None,
+            quiet_for: None,
         });
     }
 }

@@ -5,8 +5,7 @@
 
 use crate::decode::{self, Decoded};
 use crate::names::Names;
-use crate::{Shared, now};
-use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, get_sockets_info};
+use crate::{Shared, now, win};
 use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -17,7 +16,7 @@ use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::Networks;
 
 const MAX_PACKETS: usize = 20_000;
 const MAX_BYTES: usize = 48 << 20;
@@ -356,30 +355,23 @@ impl Capture {
 /// Keep the port -> program table fresh while a capture runs, and label packets that
 /// arrived before their connection showed up in it.
 fn owners_loop(shared: &Shared, run: u64) {
-    let Ok(mut sys) = System::new() else { return };
     let mut programs: HashMap<u32, String> = HashMap::new();
     let mut round = 0u32;
     while shared.capture.run.load(Ordering::SeqCst) == run {
-        if let Ok(sockets) = get_sockets_info(AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6, ProtocolFlags::TCP | ProtocolFlags::UDP) {
+        if let Ok(tcp) = win::tcp_table() {
             // Process ids get reused: forget what we knew every so often.
             round += 1;
             if round % 30 == 0 {
                 programs.clear();
             }
             let mut owners = HashMap::new();
-            for s in &sockets {
-                let (tcp, port) = match &s.protocol_socket_info {
-                    ProtocolSocketInfo::Tcp(t) => (true, t.local_port),
-                    ProtocolSocketInfo::Udp(u) => (false, u.local_port),
-                };
-                let pid = s.associated_pids.first().copied().unwrap_or(0);
+            let sockets = tcp.iter().map(|r| (true, r.local_port, r.pid)).chain(win::udp_ports().into_iter().map(|(port, pid)| (false, port, pid)));
+            for (tcp, port, pid) in sockets {
                 let program = programs.entry(pid).or_insert_with(|| {
                     if pid == 0 || pid == 4 {
                         return "System".into();
                     }
-                    let spid = Pid::from_u32(pid);
-                    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[spid]), true, ProcessRefreshKind::nothing());
-                    sys.process(spid).map(|p| p.name().to_string_lossy().into_owned()).unwrap_or_else(|| "(exited)".into())
+                    win::process(pid).map(|p| p.name).unwrap_or_else(|| "(exited)".into())
                 });
                 owners.insert((tcp, port), program.clone());
             }

@@ -401,6 +401,8 @@ pub fn run_once(cfg: &Cfg, cooldown: i64, db: &Mutex<Store>, transport: Transpor
             remote_port: 0,
             message: line.split_once('\n').map_or(line.as_str(), |(_, rest)| rest).replace('\\', ""),
             dedupe: project.into(),
+            owner: None,
+            quiet_for: None,
         });
     }
     Ok(Outcome { report, message: Some(text), status })
@@ -471,7 +473,7 @@ pub fn check_once(cfg: &crate::config::Config) -> Result<(), String> {
     let raise = |a: Alert| {
         let _ = db.lock().unwrap().insert_alert(&crate::store::NewAlert {
             ts: now(), rule: &a.rule, severity: a.severity.as_str(), action: &a.action, process: &a.subject, exe: None,
-            pid: 0, remote_ip: "", remote_port: 0, message: &a.message,
+            pid: 0, remote_ip: "", remote_port: 0, message: &a.message, owner: None, dedupe: &format!("{}|{}", a.rule, a.dedupe),
         });
     };
     let outcome = run_once(&cfg.deps, cfg.settings.alert_cooldown_secs, &db, osv, &|p| trusted.contains_key(&trust_key(RULE, p)), &raise)?;

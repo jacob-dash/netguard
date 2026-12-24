@@ -1,16 +1,22 @@
+use crate::store::Store;
 use crate::{Shared, block, names, now, sigs};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const DASHBOARD: &str = include_str!("dashboard.html");
 /// The page is one self-contained file: nothing may be loaded from, or sent to, anywhere else.
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const REVIEW_DAYS: i64 = 7;
+
+/// Figures of the longer windows, kept for a moment: (window, start, until when, figures). They are the same for every
+/// page that is open, and a week's worth is read from hundreds of thousands of rows.
+static FIGURES: Mutex<Vec<(&str, i64, Instant, Value)>> = Mutex::new(Vec::new());
 
 /// The dashboard over https under a local name.
 pub struct Https {
@@ -307,19 +313,43 @@ fn annotate(v: &mut Value, names: &names::Names, sigs: &HashMap<String, sigs::Si
     }
 }
 
+fn figures(db: &Store, window: &'static str, since: i64, bucket: i64, keep: u64) -> Result<Value, String> {
+    if keep > 0 {
+        let held = FIGURES.lock().unwrap();
+        if let Some(f) = held.iter().find(|f| f.0 == window && f.1 == since && Instant::now() < f.2) {
+            return Ok(f.3.clone());
+        }
+    }
+    let v = db.analytics(since, bucket).map_err(|e| e.to_string())?;
+    if keep > 0 {
+        let mut held = FIGURES.lock().unwrap();
+        held.retain(|f| f.0 != window);
+        held.push((window, since, Instant::now() + Duration::from_secs(keep), v.clone()));
+    }
+    Ok(v)
+}
+
 fn dashboard(shared: &Shared, window: &str) -> Result<String, String> {
-    let (window, span, bucket) = match window {
-        "24h" => ("24h", 86_400, 900),
-        "7d" => ("7d", 604_800, 10_800),
-        _ => ("1h", 3_600, 60),
+    let (window, span, bucket, keep) = match window {
+        "24h" => ("24h", 86_400, 900, 30),
+        "7d" => ("7d", 604_800, 10_800, 120),
+        _ => ("1h", 3_600, 60, 0),
     };
     let t = now();
     let since = (t - span) / bucket * bucket + bucket;
-    let (mut v, mut scored, trusted, blocks) = {
-        let db = shared.db.lock().unwrap();
+    let (mut v, mut review, trusted, blocks) = {
+        let db = shared.reader.lock().unwrap();
+        let mut review = db.review(t - REVIEW_DAYS * 86_400, since).map_err(|e| e.to_string())?;
+        // The list belongs to the program: once per program is enough, on its newest entry.
+        let mut listed = HashSet::new();
+        for a in review.open.iter_mut().chain(review.window.iter_mut()).filter(|a| a["rule"] == "beaconing") {
+            if let Some(owner) = a["owner"].as_str().filter(|o| listed.insert(o.to_string())) {
+                a["checkins"] = db.beacons_of(owner, t - 86_400).map_err(|e| e.to_string())?;
+            }
+        }
         (
-            db.analytics(since, bucket).map_err(|e| e.to_string())?,
-            db.scored_alerts(t - REVIEW_DAYS * 86_400).map_err(|e| e.to_string())?,
+            figures(&db, window, since, bucket, keep)?,
+            review,
             db.trusted().map_err(|e| e.to_string())?,
             db.blocks().map_err(|e| e.to_string())?,
         )
@@ -328,7 +358,7 @@ fn dashboard(shared: &Shared, window: &str) -> Result<String, String> {
     let names = shared.names.read().unwrap();
     {
         let sigs = shared.sigs.lock().unwrap();
-        for a in scored.iter_mut() {
+        for a in review.open.iter_mut().chain(review.window.iter_mut()) {
             annotate(a, &names, &sigs);
         }
     }
@@ -338,13 +368,9 @@ fn dashboard(shared: &Shared, window: &str) -> Result<String, String> {
         }
     }
 
-    // Needs review: not yet reviewed and not routine, most urgent first.
-    let open = |a: &&Value| a["acked"] == false;
-    let mut review: Vec<&Value> = scored.iter().filter(open).filter(|a| a["priority"] != "routine").collect();
-    review.sort_by_key(|a| (a["priority"] != "now", -a["last_ts"].as_i64().unwrap_or(0)));
-    v["review"] = json!(review);
-    v["routine_open"] = json!(scored.iter().filter(open).filter(|a| a["priority"] == "routine").count());
-    v["alerts"] = scored.iter().filter(|a| a["last_ts"].as_i64().unwrap_or(0) >= since).take(200).cloned().collect();
+    v["review"] = json!(review.open);
+    v["routine_open"] = json!(review.routine);
+    v["alerts"] = json!(review.window);
     v["trusted"] = json!(trusted);
     v["blocks"] = json!(blocks);
     v["capturing"] = json!(shared.capture.running());

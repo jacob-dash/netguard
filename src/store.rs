@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 pub struct Store {
-    db: Connection,
+    pub(crate) db: Connection,
 }
 
 pub struct NewConn<'a> {
@@ -17,6 +17,8 @@ pub struct NewConn<'a> {
     pub remote_ip: &'a str,
     pub remote_port: u16,
     pub flag: Option<&'a str>,
+    /// "tcp" or "udp".
+    pub proto: &'a str,
 }
 
 pub struct NewAlert<'a> {
@@ -30,6 +32,10 @@ pub struct NewAlert<'a> {
     pub remote_ip: &'a str,
     pub remote_port: u16,
     pub message: &'a str,
+    /// What an "always allow" of this alert covers, when that is narrower than the program.
+    pub owner: Option<&'a str>,
+    /// Repeats with the same key are counted on this alert.
+    pub dedupe: &'a str,
 }
 
 /// A dependency finding in one project (deps.rs). Kept for good once seen, so it is told only once.
@@ -53,7 +59,7 @@ pub struct DepRow {
     pub notified: bool,
 }
 
-type R<T> = rusqlite::Result<T>;
+pub type R<T> = rusqlite::Result<T>;
 
 impl Store {
     pub fn open(path: &str) -> R<Store> {
@@ -87,14 +93,22 @@ impl Store {
                version TEXT NOT NULL, severity TEXT NOT NULL, fixed TEXT NOT NULL, title TEXT NOT NULL,
                aliases TEXT NOT NULL, manifests TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
                notified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project, package, advisory));
-             CREATE TABLE IF NOT EXISTS osv_cache(id TEXT PRIMARY KEY, modified TEXT NOT NULL, body TEXT NOT NULL, fetched INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS osv_cache(id TEXT PRIMARY KEY, modified TEXT NOT NULL, body TEXT NOT NULL, fetched INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS beacons(
+               owner TEXT NOT NULL, dest TEXT NOT NULL, port INTEGER NOT NULL, every REAL NOT NULL,
+               first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, hits INTEGER NOT NULL, PRIMARY KEY(owner, dest, port)) WITHOUT ROWID;",
         )?;
         // Columns added since the first version: bring older databases up to date.
-        for (table, column, decl) in [("alerts", "acked", "INTEGER NOT NULL DEFAULT 0"), ("signatures", "hash", "TEXT NOT NULL DEFAULT ''"), ("trusted", "hash", "TEXT"), ("blocks", "exe", "TEXT"), ("blocks", "ip", "TEXT")] {
+        for (table, column, decl) in [("alerts", "acked", "INTEGER NOT NULL DEFAULT 0"), ("signatures", "hash", "TEXT NOT NULL DEFAULT ''"), ("trusted", "hash", "TEXT"), ("blocks", "exe", "TEXT"), ("blocks", "ip", "TEXT"),
+            ("connections", "proto", "TEXT NOT NULL DEFAULT 'tcp'"), ("alerts", "owner", "TEXT"), ("alerts", "dedupe", "TEXT")] {
             if !db.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name='{column}'"))?.exists([])? {
                 db.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
             }
         }
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS alerts_severity ON alerts(severity, last_ts);
+             CREATE INDEX IF NOT EXISTS alerts_rule ON alerts(rule, last_ts);",
+        )?;
         // Connections left open by a previous run: close them at the last moment we know we were alive.
         db.execute(
             "UPDATE connections SET ended = MAX(started, COALESCE((SELECT MAX(ts) FROM throughput), started)) WHERE ended IS NULL",
@@ -103,11 +117,20 @@ impl Store {
         Ok(Store { db })
     }
 
+    /// A second, read-only connection to a database `open` has prepared: slow questions asked on it never make the
+    /// monitor wait to write.
+    pub fn open_reader(path: &str) -> R<Store> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.pragma_update(None, "query_only", true)?;
+        Ok(Store { db })
+    }
+
     pub fn insert_conn(&self, c: &NewConn) -> R<i64> {
         self.db.execute(
-            "INSERT INTO connections(started,pid,process,exe,direction,scope,local_port,remote_ip,remote_port,flag)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![c.started, c.pid, c.process, c.exe, c.direction, c.scope, c.local_port, c.remote_ip, c.remote_port, c.flag],
+            "INSERT INTO connections(started,pid,process,exe,direction,scope,local_port,remote_ip,remote_port,flag,proto)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![c.started, c.pid, c.process, c.exe, c.direction, c.scope, c.local_port, c.remote_ip, c.remote_port, c.flag, c.proto],
         )?;
         Ok(self.db.last_insert_rowid())
     }
@@ -117,18 +140,30 @@ impl Store {
         Ok(())
     }
 
+    pub fn flag_conn(&self, id: i64, flag: &str) -> R<()> {
+        self.db.execute("UPDATE connections SET flag=?2 WHERE id=?1", params![id, flag])?;
+        Ok(())
+    }
+
     pub fn insert_alert(&self, a: &NewAlert) -> R<i64> {
         self.db.execute(
-            "INSERT INTO alerts(ts,last_ts,rule,severity,action,process,exe,pid,remote_ip,remote_port,message)
-             VALUES(?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![a.ts, a.rule, a.severity, a.action, a.process, a.exe, a.pid, a.remote_ip, a.remote_port, a.message],
+            "INSERT INTO alerts(ts,last_ts,rule,severity,action,process,exe,pid,remote_ip,remote_port,message,owner,dedupe)
+             VALUES(?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![a.ts, a.rule, a.severity, a.action, a.process, a.exe, a.pid, a.remote_ip, a.remote_port, a.message, a.owner, a.dedupe],
         )?;
         Ok(self.db.last_insert_rowid())
     }
 
-    pub fn bump_alert(&self, id: i64, ts: i64) -> R<()> {
-        self.db.execute("UPDATE alerts SET count=count+1, last_ts=?2 WHERE id=?1", params![id, ts])?;
+    /// Count `hits` more of an alert already stored.
+    pub fn bump_alert(&self, id: i64, ts: i64, hits: i64) -> R<()> {
+        self.db.execute("UPDATE alerts SET count=count+?3, last_ts=?2 WHERE id=?1", params![id, ts, hits])?;
         Ok(())
+    }
+
+    /// (repeat key, alert, last hit) of alerts hit since a moment, so a restart does not raise them all again.
+    pub fn recent_alerts(&self, since: i64) -> R<Vec<(String, i64, i64)>> {
+        let mut q = self.db.prepare("SELECT dedupe, id, last_ts FROM alerts WHERE last_ts >= ?1 AND dedupe IS NOT NULL ORDER BY id")?;
+        q.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
     }
 
     pub fn add_throughput(&self, ts: i64, rx: u64, tx: u64) -> R<()> {
@@ -199,6 +234,14 @@ impl Store {
     pub fn save_host(&self, ip: &str, name: &str, ts: i64) -> R<()> {
         self.db.execute("INSERT OR REPLACE INTO hostnames(ip,name,ts) VALUES(?1,?2,?3)", params![ip, name, ts])?;
         Ok(())
+    }
+
+    pub fn save_hosts(&self, rows: &[(String, String)], ts: i64) -> R<()> {
+        let tx = self.db.unchecked_transaction()?;
+        for (ip, name) in rows {
+            self.save_host(ip, name, ts)?;
+        }
+        tx.commit()
     }
 
     pub fn load_autostart(&self) -> R<HashMap<String, String>> {
@@ -288,113 +331,10 @@ impl Store {
         tx.commit()
     }
 
-    /// Every alert since a moment, newest first, each with a triage verdict:
-    /// priority is "now", "look" or "routine", and reason says why in plain words.
-    pub fn scored_alerts(&self, since: i64) -> R<Vec<Value>> {
-        struct Row {
-            id: i64,
-            ts: i64,
-            last_ts: i64,
-            count: i64,
-            rule: String,
-            severity: String,
-            action: String,
-            process: String,
-            exe: Option<String>,
-            pid: i64,
-            remote_ip: String,
-            remote_port: i64,
-            message: String,
-            acked: bool,
-        }
-        let mut q = self.db.prepare(
-            "SELECT id, ts, last_ts, count, rule, severity, action, process, exe, pid, remote_ip, remote_port, message, acked
-             FROM alerts WHERE last_ts >= ?1 ORDER BY last_ts DESC, id DESC LIMIT 1000",
-        )?;
-        let rows: Vec<Row> = q
-            .query_map([since], |r| {
-                Ok(Row {
-                    id: r.get(0)?,
-                    ts: r.get(1)?,
-                    last_ts: r.get(2)?,
-                    count: r.get(3)?,
-                    rule: r.get(4)?,
-                    severity: r.get(5)?,
-                    action: r.get(6)?,
-                    process: r.get(7)?,
-                    exe: r.get(8)?,
-                    pid: r.get(9)?,
-                    remote_ip: r.get(10)?,
-                    remote_port: r.get(11)?,
-                    message: r.get(12)?,
-                    acked: r.get::<_, i64>(13)? != 0,
-                })
-            })?
-            .collect::<R<_>>()?;
-
-        // Several different detectors firing on one program is the strongest signal we have.
-        let program = |r: &Row| r.exe.clone().unwrap_or_else(|| r.process.clone()).to_lowercase();
-        let mut detections: HashMap<String, std::collections::BTreeSet<&str>> = HashMap::new();
-        for r in rows.iter().filter(|r| r.pid != 0) {
-            detections.entry(program(r)).or_default().insert(r.rule.as_str());
-        }
-
-        Ok(rows
-            .iter()
-            .map(|r| {
-                let others: Vec<&str> = match detections.get(&program(r)) {
-                    Some(d) if r.pid != 0 => d.iter().copied().filter(|d| *d != r.rule).collect(),
-                    _ => Vec::new(),
-                };
-                let mut score = match r.severity.as_str() {
-                    "high" => 60,
-                    "medium" => 30,
-                    _ => 10,
-                };
-                score += 20 * others.len().min(2) as i64;
-                score += match r.rule.as_str() {
-                    "known-c2" | "defender-disabled" | "tampered-program" => 40,
-                    "beaconing" | "defender-exclusion-added" | "debugger-hijack" => 10,
-                    _ => 0,
-                };
-                let priority = if score >= 60 {
-                    "now"
-                } else if score >= 30 {
-                    "look"
-                } else {
-                    "routine"
-                };
-                let reason = if r.severity == "high" {
-                    "High-severity detection".to_string()
-                } else if !others.is_empty() {
-                    format!("Same program also tripped: {}", others.join(", "))
-                } else if r.severity == "medium" {
-                    "Medium severity, nothing else points at it".to_string()
-                } else {
-                    "Low severity, nothing else points at it".to_string()
-                };
-                json!({
-                    "id": r.id, "ts": r.ts, "last_ts": r.last_ts, "count": r.count, "rule": r.rule, "severity": r.severity,
-                    "action": r.action, "process": r.process, "exe": r.exe, "pid": r.pid, "remote_ip": r.remote_ip,
-                    "remote_port": r.remote_port, "message": r.message, "acked": r.acked,
-                    "priority": priority, "reason": reason,
-                    "trustable": !matches!(r.rule.as_str(), "known-c2" | "tampered-program"),
-                })
-            })
-            .collect())
-    }
-
-    pub fn ack(&self, ids: &[i64]) -> R<()> {
-        for id in ids {
-            self.db.execute("UPDATE alerts SET acked=1 WHERE id=?1", [id])?;
-        }
-        Ok(())
-    }
-
     /// Stop raising this alert's detection for the program behind it. `pin` supplies the file hash
     /// the exception is tied to, where that applies. Returns the exception key and its pin.
     pub fn trust_alert(&self, id: i64, ts: i64, pin: impl Fn(&str, &str) -> Option<String>) -> R<Option<(String, Option<String>)>> {
-        let found = self.db.query_row("SELECT rule, COALESCE(exe, process) FROM alerts WHERE id=?1", [id], |r| {
+        let found = self.db.query_row("SELECT rule, COALESCE(owner, exe, process) FROM alerts WHERE id=?1", [id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         });
         let Ok((rule, program)) = found else { return Ok(None) };
@@ -404,7 +344,7 @@ impl Store {
         let key = trust_key(&rule, &program);
         let hash = pin(&rule, &program);
         self.db.execute("INSERT OR REPLACE INTO trusted(key,rule,program,ts,hash) VALUES(?1,?2,?3,?4,?5)", params![key, rule, program, ts, hash])?;
-        self.db.execute("UPDATE alerts SET acked=1 WHERE rule=?1 AND LOWER(COALESCE(exe, process))=LOWER(?2)", params![rule, program])?;
+        self.db.execute("UPDATE alerts SET acked=1 WHERE rule=?1 AND LOWER(COALESCE(owner, exe, process))=LOWER(?2)", params![rule, program])?;
         Ok(Some((key, hash)))
     }
 
@@ -434,66 +374,11 @@ impl Store {
         self.db.execute("DELETE FROM connections WHERE started < ?1 AND ended IS NOT NULL", [before])?;
         self.db.execute("DELETE FROM alerts WHERE last_ts < ?1", [before])?;
         self.db.execute("DELETE FROM throughput WHERE ts < ?1", [before])?;
+        self.db.execute("DELETE FROM beacons WHERE last_seen < ?1", [before])?;
         self.db.execute("DELETE FROM hostnames WHERE ip NOT IN (SELECT ip FROM hostnames ORDER BY ts DESC LIMIT 20000)", [])?;
         Ok(())
     }
 
-    /// Everything the dashboard needs for one time window, in a single read.
-    pub fn analytics(&self, since: i64, bucket: i64) -> R<Value> {
-        let db = &self.db;
-
-        let stats = db.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(flag IS NOT NULL),0), COUNT(DISTINCT remote_ip), COUNT(DISTINCT process)
-             FROM connections WHERE started >= ?1 AND direction='out'",
-            [since],
-            |r| Ok(json!({"connections": r.get::<_, i64>(0)?, "flagged": r.get::<_, i64>(1)?, "destinations": r.get::<_, i64>(2)?, "processes": r.get::<_, i64>(3)?})),
-        )?;
-        let mut q = db.prepare(
-            "SELECT (started/?1)*?1 AS b, COUNT(*), COALESCE(SUM(flag IS NOT NULL),0)
-             FROM connections WHERE started >= ?2 AND direction='out' GROUP BY b ORDER BY b",
-        )?;
-        let timeline: Vec<Value> = q
-            .query_map(params![bucket, since], |r| Ok(json!({"t": r.get::<_, i64>(0)?, "n": r.get::<_, i64>(1)?, "flagged": r.get::<_, i64>(2)?})))?
-            .collect::<R<_>>()?;
-
-        // Samples are 10 s wide; divide by the seconds actually sampled so partial buckets are not understated.
-        let mut q = db.prepare(
-            "SELECT (ts/?1)*?1 AS b, SUM(rx)*1.0/(COUNT(*)*10), SUM(tx)*1.0/(COUNT(*)*10)
-             FROM throughput WHERE ts >= ?2 GROUP BY b ORDER BY b",
-        )?;
-        let throughput: Vec<Value> = q
-            .query_map(params![bucket, since], |r| Ok(json!({"t": r.get::<_, i64>(0)?, "rx": r.get::<_, f64>(1)?, "tx": r.get::<_, f64>(2)?})))?
-            .collect::<R<_>>()?;
-
-        let mut q = db.prepare(
-            "SELECT process, COUNT(*) c, COUNT(DISTINCT remote_ip), COALESCE(SUM(flag IS NOT NULL),0)
-             FROM connections WHERE started >= ?1 AND direction='out' GROUP BY process ORDER BY c DESC, process LIMIT 12",
-        )?;
-        let top_processes: Vec<Value> = q
-            .query_map([since], |r| Ok(json!({"name": r.get::<_, String>(0)?, "conns": r.get::<_, i64>(1)?, "dests": r.get::<_, i64>(2)?, "flagged": r.get::<_, i64>(3)?})))?
-            .collect::<R<_>>()?;
-
-        let mut q = db.prepare(
-            "SELECT remote_ip, COUNT(*) c, GROUP_CONCAT(DISTINCT process), scope
-             FROM connections WHERE started >= ?1 AND direction='out' GROUP BY remote_ip ORDER BY c DESC, remote_ip LIMIT 12",
-        )?;
-        let top_dests: Vec<Value> = q
-            .query_map([since], |r| Ok(json!({"ip": r.get::<_, String>(0)?, "conns": r.get::<_, i64>(1)?, "processes": r.get::<_, String>(2)?, "scope": r.get::<_, String>(3)?})))?
-            .collect::<R<_>>()?;
-
-        let mut q = db.prepare(
-            "SELECT remote_port, COUNT(*) c FROM connections WHERE started >= ?1 AND direction='out'
-             GROUP BY remote_port ORDER BY c DESC, remote_port LIMIT 12",
-        )?;
-        let top_ports: Vec<Value> =
-            q.query_map([since], |r| Ok(json!({"port": r.get::<_, i64>(0)?, "conns": r.get::<_, i64>(1)?})))?.collect::<R<_>>()?;
-
-        Ok(json!({
-            "stats": stats,
-            "timeline": timeline, "throughput": throughput,
-            "top_processes": top_processes, "top_dests": top_dests, "top_ports": top_ports,
-        }))
-    }
 }
 
 /// Identity of a "never raise this detection for this program" exception.

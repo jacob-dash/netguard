@@ -2,11 +2,14 @@
 //! running inside each svchost.exe, and the DNS name a remote address was looked up as.
 //! Both come from Windows itself; nothing is sent to the network to get them.
 
-use crate::{Shared, block, now};
+use crate::{Shared, now, win};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Addresses with a name held in memory. The database keeps the most recent 20,000.
+const MOST_HOSTS: usize = 40_000;
 
 #[derive(Default)]
 pub struct Names {
@@ -23,9 +26,6 @@ impl Names {
     }
 }
 
-const SCRIPT: &str = r#"Get-CimInstance Win32_Service -Filter 'ProcessId > 0' | ForEach-Object { "S`t$($_.ProcessId)`t$($_.DisplayName)" }
-Get-DnsClientCache -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 1 -or $_.Type -eq 28 } | ForEach-Object { "D`t$($_.Data)`t$($_.Entry)" }"#;
-
 /// Per-user services carry a session suffix ("Clipboard User Service_134186c") that means nothing to a reader.
 fn tidy_service(name: &str) -> &str {
     match name.rsplit_once('_') {
@@ -34,32 +34,12 @@ fn tidy_service(name: &str) -> &str {
     }
 }
 
-fn parse(out: &str) -> (HashMap<u32, String>, Vec<(String, String)>) {
-    let mut by_pid: HashMap<u32, Vec<&str>> = HashMap::new();
-    let mut hosts = Vec::new();
-    for line in out.lines() {
-        let mut parts = line.splitn(3, '\t');
-        let (Some(kind), Some(a), Some(b)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let b = b.trim();
-        match kind {
-            "S" => {
-                if let (Ok(pid), false) = (a.trim().parse::<u32>(), b.is_empty()) {
-                    by_pid.entry(pid).or_default().push(tidy_service(b));
-                }
-            }
-            "D" => {
-                let name = b.trim_end_matches('.').to_lowercase();
-                // Normalise the address the same way connections are written; skip names that are just addresses.
-                if let (Ok(ip), false) = (a.trim().parse::<IpAddr>(), name.is_empty() || name.parse::<IpAddr>().is_ok()) {
-                    hosts.push((ip.to_canonical().to_string(), name));
-                }
-            }
-            _ => {}
-        }
-    }
-    let services = by_pid
+/// One short label per process: the first two services it hosts, and how many more.
+fn label(services: Vec<(u32, String)>) -> HashMap<u32, String> {
+    win::by_process(services)
         .into_iter()
-        .map(|(pid, mut names)| {
+        .map(|(pid, names)| {
+            let mut names: Vec<&str> = names.iter().map(|n| tidy_service(n)).collect();
             names.sort_unstable();
             let extra = names.len().saturating_sub(2);
             let mut text = names[..names.len().min(2)].join(", ");
@@ -68,8 +48,42 @@ fn parse(out: &str) -> (HashMap<u32, String>, Vec<(String, String)>) {
             }
             (pid, text)
         })
-        .collect();
-    (services, hosts)
+        .collect()
+}
+
+impl Shared {
+    /// Remember which name each address was looked up as. Only changes are written.
+    pub fn learn_names(&self, found: impl IntoIterator<Item = (IpAddr, String)>) {
+        let mut fresh = Vec::new();
+        {
+            let mut names = self.names.write().unwrap();
+            for (ip, name) in found {
+                let name = name.trim_end_matches('.').to_lowercase();
+                // An address "looked up" as itself is not a name.
+                if name.is_empty() || name.parse::<IpAddr>().is_ok() || ip.is_unspecified() {
+                    continue;
+                }
+                // Written the same way connections are.
+                let ip = ip.to_canonical().to_string();
+                if names.hosts.get(&ip) != Some(&name) {
+                    names.hosts.insert(ip.clone(), name.clone());
+                    fresh.push((ip, name));
+                }
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        let t = now();
+        let kept = {
+            let db = self.db.lock().unwrap();
+            let _ = db.save_hosts(&fresh, t);
+            (self.names.read().unwrap().hosts.len() > MOST_HOSTS).then(|| db.load_hosts().unwrap_or_default())
+        };
+        if let Some(kept) = kept {
+            self.names.write().unwrap().hosts = kept.into_iter().collect();
+        }
+    }
 }
 
 pub fn start(shared: Arc<Shared>) {
@@ -78,27 +92,10 @@ pub fn start(shared: Arc<Shared>) {
     }
     std::thread::spawn(move || {
         loop {
-            if let Ok(out) = block::powershell(SCRIPT, &[]) {
-                let (services, hosts) = parse(&out);
-                let t = now();
-                let mut fresh = Vec::new();
-                {
-                    let mut names = shared.names.write().unwrap();
-                    names.services = services;
-                    for (ip, name) in hosts {
-                        if names.hosts.get(&ip) != Some(&name) {
-                            names.hosts.insert(ip.clone(), name.clone());
-                            fresh.push((ip, name));
-                        }
-                    }
-                }
-                if !fresh.is_empty() {
-                    let db = shared.db.lock().unwrap();
-                    for (ip, name) in fresh {
-                        let _ = db.save_host(&ip, &name, t);
-                    }
-                }
+            if let Ok(services) = win::services() {
+                shared.names.write().unwrap().services = label(services);
             }
+            shared.learn_names(win::dns_cache());
             std::thread::sleep(Duration::from_secs(20));
         }
     });
@@ -106,16 +103,32 @@ pub fn start(shared: Arc<Shared>) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::*;
 
     #[test]
-    fn parses_services_and_hosts() {
-        let out = "S\t2904\tDNS Client\nS\t3808\tConnected Devices Platform User Service_134186c\nS\t900\tB\nS\t900\tA\nS\t900\tC\n\
-                   D\t140.82.112.3\tGitHub.com.\nD\t2606:4700:0000::1111\tone.one.one.one\nD\t10.0.0.1\t10.0.0.1\nnoise";
-        let (services, hosts) = parse(out);
+    fn services_are_labelled_per_process() {
+        let list = [(2904, "DNS Client"), (3808, "Connected Devices Platform User Service_134186c"), (900, "B"), (900, "A"), (900, "C")];
+        let services = label(list.map(|(pid, name)| (pid, name.to_string())).to_vec());
         assert_eq!(services[&2904], "DNS Client");
         assert_eq!(services[&3808], "Connected Devices Platform User Service");
         assert_eq!(services[&900], "A, B +1");
-        assert_eq!(hosts, vec![("140.82.112.3".to_string(), "github.com".to_string()), ("2606:4700::1111".to_string(), "one.one.one.one".to_string())]);
+    }
+
+    #[test]
+    fn names_are_tidied_and_only_changes_are_kept() {
+        let shared = Shared::for_test();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        shared.learn_names([
+            (ip("140.82.112.3"), "GitHub.com.".to_string()),
+            (ip("2606:4700:0000::1111"), "one.one.one.one".to_string()),
+            (ip("::ffff:1.2.3.4"), "mapped.example".to_string()),
+            (ip("10.0.0.1"), "10.0.0.1".to_string()),
+        ]);
+        let hosts = shared.names.read().unwrap().hosts.clone();
+        assert_eq!(hosts.len(), 3);
+        assert_eq!(hosts["140.82.112.3"], "github.com");
+        assert_eq!(hosts["2606:4700::1111"], "one.one.one.one");
+        assert_eq!(hosts["1.2.3.4"], "mapped.example");
+        assert_eq!(shared.db.lock().unwrap().load_hosts().unwrap().len(), 3);
     }
 }

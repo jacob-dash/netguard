@@ -91,6 +91,7 @@ pub struct ConnInfo<'a> {
     pub remote_ip: IpAddr,
     pub remote_port: u16,
     pub scope: Scope,
+    pub udp: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -107,11 +108,16 @@ pub struct Rule {
     #[serde(skip)]
     pub remote: Vec<Cidr>,
     pub scope: Scope,
+    /// "tcp", "udp" or "any".
+    pub proto: &'static str,
 }
 
 impl Rule {
     pub fn matches(&self, c: &ConnInfo) -> bool {
         if !self.enabled {
+            return false;
+        }
+        if self.proto != "any" && (self.proto == "udp") != c.udp {
             return false;
         }
         if self.scope != Scope::Any && self.scope != c.scope {
@@ -163,6 +169,14 @@ pub fn compile(defs: &[RuleDef]) -> Result<Vec<Rule>, String> {
             "any" => Scope::Any,
             s => return Err(err(format!("unknown scope '{s}' (public | private | any)"))),
         };
+        // Port numbers in rules mean TCP services: the same number is any game or call over UDP.
+        let proto = match d.proto.as_str() {
+            "" if d.ports.is_empty() => "any",
+            "" | "tcp" => "tcp",
+            "udp" => "udp",
+            "any" => "any",
+            s => return Err(err(format!("unknown proto '{s}' (tcp | udp | any)"))),
+        };
         let process = d.process.clone().map(|p| p.into_vec()).unwrap_or_default();
         let path = d.path.clone().map(|p| p.into_vec()).unwrap_or_default();
         let remote = d.remote.iter().map(|s| Cidr::parse(s)).collect::<Result<Vec<_>, _>>().map_err(&err)?;
@@ -181,6 +195,7 @@ pub fn compile(defs: &[RuleDef]) -> Result<Vec<Rule>, String> {
             remote_text: d.remote.clone(),
             remote,
             scope,
+            proto,
         });
     }
     Ok(out)
@@ -272,8 +287,12 @@ mod tests {
     fn default_config_compiles() {
         let cfg: crate::config::Config = toml::from_str(crate::config::DEFAULT_CONFIG).unwrap();
         let rules = compile(&cfg.rules).unwrap();
-        let c = ConnInfo { process: "mshta.exe", exe: None, remote_ip: "8.8.8.8".parse().unwrap(), remote_port: 443, scope: Scope::Public };
+        let c = ConnInfo { process: "mshta.exe", exe: None, remote_ip: "8.8.8.8".parse().unwrap(), remote_port: 443, scope: Scope::Public, udp: false };
         let hits: Vec<_> = rules.iter().filter(|r| r.matches(&c)).map(|r| r.name.as_str()).collect();
         assert_eq!(hits, ["lolbin-network"]);
+        // Rules about a program cover UDP; rules about a port do not unless they say so.
+        let c = |port| ConnInfo { process: "mshta.exe", exe: None, remote_ip: "8.8.8.8".parse().unwrap(), remote_port: port, scope: Scope::Public, udp: true };
+        let hits = |port| rules.iter().filter(|r| r.matches(&c(port))).map(|r| r.name.as_str()).collect::<Vec<_>>();
+        assert_eq!((hits(443), hits(4444)), (vec!["lolbin-network"], vec!["lolbin-network"]));
     }
 }

@@ -4,6 +4,7 @@ mod capture;
 mod config;
 mod decode;
 mod deps;
+mod history;
 mod host;
 mod intel;
 mod keys;
@@ -16,6 +17,7 @@ mod store;
 mod tls;
 mod threats;
 mod web;
+mod win;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,13 +26,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Shared {
     pub db: Mutex<store::Store>,
+    /// The same database again, for the dashboard's questions: they can take a second, and the monitor must not wait.
+    pub reader: Mutex<store::Store>,
     pub live: Mutex<Live>,
     pub elevated: bool,
     pub started: i64,
     /// Current settings; replaced when netguard.toml is edited.
     pub cfg: RwLock<config::Config>,
-    /// Alert de-duplication: key -> (alert id, last hit).
-    pub cooldown: Mutex<HashMap<String, (i64, i64)>>,
+    /// Alert de-duplication, by alert key.
+    pub cooldown: Mutex<HashMap<String, alerts::Repeat>>,
     /// "Always allow" exceptions: detection + program pairs that never raise an alert,
     /// each optionally pinned to the hash of the file that was allowed.
     pub trusted: RwLock<HashMap<String, Option<String>>>,
@@ -134,12 +138,14 @@ fn run(cfg_path: PathBuf) -> Result<(), String> {
     }
     let (cfg, rules) = load(&cfg_path)?;
     let db = store::Store::open(&cfg.settings.database).map_err(|e| format!("cannot open database {}: {e}", cfg.settings.database))?;
+    let reader = store::Store::open_reader(&cfg.settings.database).map_err(|e| format!("cannot open database {} for reading: {e}", cfg.settings.database))?;
     let elevated = block::is_elevated();
     let trusted: HashMap<String, Option<String>> = db.trusted_keys().unwrap_or_default().into_iter().collect();
     let (sig_tx, sig_rx) = mpsc::channel();
 
     let shared = Arc::new(Shared {
         db: Mutex::new(db),
+        reader: Mutex::new(reader),
         live: Mutex::new(Live { rules: rules.clone(), ..Live::default() }),
         elevated,
         started: now(),
@@ -159,6 +165,7 @@ fn run(cfg_path: PathBuf) -> Result<(), String> {
         names: RwLock::new(names::Names::default()),
         capture: capture::Capture::default(),
     });
+    shared.load_repeats();
     let https = https_setup(&shared, &cfg.settings);
     let (ready, name) = (https.as_ref().is_some_and(|h| h.setup.named && h.setup.trusted), cfg.settings.hostname.clone());
     let https_url = web::start(shared.clone(), &cfg.settings.listen, https)?;
@@ -274,4 +281,33 @@ fn unblock(cfg_path: PathBuf) -> Result<(), String> {
     }
     println!("removed {removed} firewall rule(s)");
     Ok(())
+}
+
+#[cfg(test)]
+impl Shared {
+    /// A monitor's surroundings with an empty in-memory database: nothing on this PC is read or changed.
+    pub fn for_test() -> Arc<Shared> {
+        Arc::new(Shared {
+            db: Mutex::new(store::Store::open(":memory:").unwrap()),
+            reader: Mutex::new(store::Store::open(":memory:").unwrap()),
+            live: Mutex::new(Live::default()),
+            elevated: false,
+            started: 0,
+            cfg: RwLock::new(config::Config::default()),
+            cooldown: Mutex::new(HashMap::new()),
+            trusted: RwLock::new(HashMap::new()),
+            sigs: Mutex::new(HashMap::new()),
+            sig_tx: Mutex::new(mpsc::channel().0),
+            intel: RwLock::new(intel::Intel::default()),
+            threats: RwLock::new(threats::Threats::default().snapshot()),
+            repositories: RwLock::new(repositories::Scan::default()),
+            repository_refresh: std::sync::atomic::AtomicBool::new(false),
+            keys: RwLock::new(keys::Health::default()),
+            keys_refresh: std::sync::atomic::AtomicBool::new(false),
+            deps: RwLock::new(deps::State::default()),
+            deps_refresh: std::sync::atomic::AtomicBool::new(false),
+            names: RwLock::new(names::Names::default()),
+            capture: capture::Capture::default(),
+        })
+    }
 }

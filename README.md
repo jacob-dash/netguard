@@ -13,14 +13,18 @@ does not remove anything; blocking happens only when you ask for it.
 
 ## What it shows
 
-- **Connection alerts:** outbound TCP connections matched against rules in
+- **Connection alerts:** outbound connections matched against rules in
   `netguard.toml` (Telnet/SMB to the internet, built-in Windows tools calling out,
   programs running from Temp, common RAT/backdoor/Tor ports, and so on).
 - **Behaviour detectors:** first-time internet use by a program, new listening ports,
   unsigned programs, beaconing (regular check-ins to the same address), and known
-  command-and-control addresses from public blocklists.
+  command-and-control addresses from public blocklists. A new list is also checked
+  against open connections and those of the last two days.
+  A signed program that polls many addresses is one routine note with the full list
+  in its details. An unsigned program or a script run from a temporary place still
+  gets an alert of its own.
 - **System changes:** new autostart entries (Run keys, Startup folder, Winlogon,
-  scheduled tasks, services), Microsoft Defender real-time protection turned off or
+  scheduled tasks, services) and changes to what an existing one runs, Microsoft Defender real-time protection turned off or
   exclusions added, Firewall/UAC off, Remote Desktop on, proxy or hosts-file changes.
   Exclusions inside your own project folders (`own_folders`) are told as *take a look*.
 - **Threat Analysis:** CISA Known Exploited Vulnerabilities and recent GitHub
