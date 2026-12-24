@@ -25,6 +25,8 @@ pub struct Settings {
     pub retention_days: u32,
     /// How long connections are kept one by one; older ones are kept as daily summaries.
     pub detail_hours: u32,
+    /// Follow connections through Windows event tracing (needs Administrator) instead of polling.
+    pub event_tracing: bool,
     pub alert_cooldown_secs: i64,
     pub open_window: bool,
     /// Short name the dashboard answers to over https, e.g. "firewall" for https://firewall/. Empty turns https off.
@@ -40,6 +42,7 @@ impl Default for Settings {
             poll_ms: 1000,
             retention_days: 14,
             detail_hours: 48,
+            event_tracing: false,
             alert_cooldown_secs: 600,
             open_window: true,
             hostname: "firewall".into(),

@@ -4,7 +4,8 @@
 [settings]
 listen = "127.0.0.1:7878"     # dashboard address; keep it on loopback
 database = "netguard.db"
-poll_ms = 1000                # how often the connection table is sampled
+poll_ms = 1000                # how often the dashboard's live figures are refreshed, and the connection table read when event tracing is off
+event_tracing = false         # true: follow connections through Windows event tracing, UDP included (needs Administrator; otherwise polling)
 detail_hours = 48             # connections older than this are kept as daily summaries (at least 26)
 retention_days = 14           # history kept in the database
 alert_cooldown_secs = 600     # repeat hits of the same alert within this window are counted, not re-raised

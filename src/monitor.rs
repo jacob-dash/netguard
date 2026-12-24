@@ -4,18 +4,22 @@ use crate::rules::{self, Action, ConnInfo, Rule, Scope, Severity};
 use crate::sigs::{self, SigReq};
 use crate::store::NewConn;
 use crate::win::{self, Process, TICKS_PER_SEC, TcpKind, Ticks};
-use crate::{Shared, block, now};
+use crate::{Shared, block, etw, now};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant, SystemTime};
 
 const LEARNING_SECS: i64 = 120;
 const SAMPLE_SECS: i64 = 10;
 /// First port of the range Windows hands out for temporary sockets.
 const EPHEMERAL: u16 = 49152;
+/// How often the connection table is read while event tracing reports connections as they happen: only to catch
+/// attempts nobody answers and anything the trace had to drop.
+const CHECK_SECS: u64 = 5;
 /// A UDP flow with nothing sent for this long is over.
 const UDP_IDLE_SECS: i64 = 60;
 const BEACON_QUIET: i64 = crate::alerts::LONGEST_QUIET;
@@ -86,6 +90,10 @@ pub struct Monitor {
     cfg_mtime: Option<SystemTime>,
     cfg: Config,
     rules: Vec<Rule>,
+    trace: Option<etw::Trace>,
+    /// When tracing began, and when to try again if it is off.
+    trace_since: i64,
+    trace_retry: i64,
     procs: HashMap<u32, KnownProcess>,
     active: HashMap<Key, Active>,
     listeners: HashSet<(u32, u16)>,
@@ -120,6 +128,9 @@ impl Monitor {
             cfg_mtime,
             cfg,
             rules,
+            trace: None,
+            trace_since: 0,
+            trace_retry: 0,
             procs: HashMap::new(),
             active: HashMap::new(),
             listeners: HashSet::new(),
@@ -134,11 +145,17 @@ impl Monitor {
         let mut last_net = Instant::now();
         let (mut acc_rx, mut acc_tx, mut acc_slot) = (0u64, 0u64, now() / SAMPLE_SECS);
         let mut last_prune = 0i64;
+        let mut last_poll: Option<Instant> = None;
 
         loop {
             let tick = Instant::now();
             self.reload_config();
-            self.poll_connections();
+            self.start_trace();
+            let every = if self.trace.is_some() { CHECK_SECS } else { 0 };
+            if last_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(every)) {
+                last_poll = Some(tick);
+                self.poll_connections();
+            }
             self.recheck_intel(now());
 
             // System-wide throughput.
@@ -159,6 +176,7 @@ impl Monitor {
                 live.tx_rate = tx as f64 / secs;
                 live.conns = self.active.values().map(|a| a.view.clone()).collect();
                 live.learning = t < self.learning_until;
+                live.tracing = self.trace.is_some();
             }
 
             if t - last_prune > 3600 {
@@ -166,9 +184,93 @@ impl Monitor {
                 let _ = self.shared.db.lock().unwrap().prune(t - self.cfg.settings.retention_days as i64 * 86400);
                 self.shared.tidy_repeats(t);
                 self.contacts.retain(|_, c| c.times.last().is_some_and(|l| t - *l <= 2 * 3600));
+                if let Some(trace) = &self.trace {
+                    let (lost, dropped) = (trace.lost(), trace.counters.dropped.load(std::sync::atomic::Ordering::Relaxed));
+                    if lost > 0 || dropped > 0 {
+                        println!("event tracing: {lost} events lost by Windows, {dropped} dropped here since it started");
+                    }
+                }
             }
 
-            std::thread::sleep(Duration::from_millis(self.cfg.settings.poll_ms).saturating_sub(tick.elapsed()));
+            self.take_events(tick + Duration::from_millis(self.cfg.settings.poll_ms));
+        }
+    }
+
+    /// Switch event tracing on when the settings ask for it, and off when they no longer do.
+    fn start_trace(&mut self) {
+        if !self.cfg.settings.event_tracing {
+            self.trace = None;
+            self.trace_retry = 0;
+            return;
+        }
+        if self.trace.is_some() || !self.shared.elevated || now() < self.trace_retry {
+            return;
+        }
+        self.trace_retry = now() + 300;
+        match etw::start(etw::SESSION) {
+            Ok(trace) => {
+                println!("watching connections through Windows event tracing");
+                self.trace = Some(trace);
+                self.trace_since = now();
+            }
+            Err(e) => eprintln!("{e}: reading the connection table every {} ms instead", self.cfg.settings.poll_ms),
+        }
+    }
+
+    /// Handle traced events until the moment the next tick is due; without a trace, just wait for it.
+    fn take_events(&mut self, until: Instant) {
+        let begun = Instant::now();
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let Some(trace) = &self.trace else {
+                std::thread::sleep(left);
+                return;
+            };
+            match trace.events.recv_timeout(left) {
+                Ok(event) => self.on_event(event),
+                Err(RecvTimeoutError::Timeout) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    eprintln!("event tracing stopped: reading the connection table instead, and trying again in a minute");
+                    self.trace = None;
+                    self.trace_retry = now() + 60;
+                }
+            }
+            // Behind: work the queue off, but let a tick run now and then.
+            if left.is_zero() && begun.elapsed() > Duration::from_secs(2) {
+                return;
+            }
+        }
+    }
+
+    fn on_event(&mut self, event: etw::Event) {
+        let secs = |at: Ticks| at / TICKS_PER_SEC - 11_644_473_600;
+        match event {
+            etw::Event::Opened { pid, local_port, remote, remote_port, outbound, at } => {
+                let key = Key { udp: false, pid, local_port, remote, remote_port };
+                if !self.active.contains_key(&key) {
+                    let owner = self.owner_of(pid, at);
+                    self.on_new(key, outbound, secs(at), owner);
+                }
+            }
+            etw::Event::Closed { pid, local_port, remote, remote_port, at } => {
+                if let Some(a) = self.active.remove(&Key { udp: false, pid, local_port, remote, remote_port }) {
+                    let _ = self.shared.db.lock().unwrap().close_conn(a.db_id, secs(at).max(a.view.started));
+                }
+            }
+            etw::Event::Udp { pid, local_port, remote, remote_port, at } => {
+                let key = Key { udp: true, pid, local_port, remote, remote_port };
+                if let Some(a) = self.active.get_mut(&key) {
+                    a.used = secs(at);
+                    return;
+                }
+                // UDP has no "accepted": a fixed low port here answering a temporary one there is a server replying.
+                let outbound = !(local_port < 32768 && remote_port >= 32768);
+                let owner = self.owner_of(pid, at);
+                self.on_new(key, outbound, secs(at), owner);
+            }
+            etw::Event::Name { host, addresses } => {
+                self.shared.learn_names(addresses.into_iter().map(|a| (a, host.clone())));
+            }
         }
     }
 
@@ -229,6 +331,11 @@ impl Monitor {
             }
             let key = Key { udp: false, pid: r.pid, local_port: r.local_port, remote: r.remote, remote_port: r.remote_port };
             if !seen.insert(key) || self.active.contains_key(&key) {
+                continue;
+            }
+            // The trace has reported this one's end already; taking its last moments for a new connection would count
+            // it twice.
+            if r.kind == TcpKind::Closing && self.trace.is_some() {
                 continue;
             }
             let owner = self.owner_of(r.pid, r.created);
@@ -417,8 +524,9 @@ impl Monitor {
     /// Note a contact, and say what to tell when this program contacts this address on a timer.
     ///
     /// A signed program that polls a hundred sites is one alert with a list, because a hundred alerts would hide
-    /// everything else. What would be hidden in such a list gets its own alert: every unsigned program, and
-    /// every interpreter running something from a place nobody installs to.
+    /// everything else. What would be hidden in such a list gets its own alert: every unsigned program, every
+    /// interpreter running something from a place nobody installs to, and every interpreter contacting an address
+    /// this PC never looked up a name for.
     fn beacon(&mut self, program: &str, process: &str, exe: Option<&String>, script: Option<&str>, ip: &str, port: u16, t: i64) -> Option<Beacon> {
         let owner = match script {
             Some(s) => format!("{program} running {s}"),
@@ -453,10 +561,13 @@ impl Monitor {
         }
         let signed = signature.is_some_and(|(trusted, _)| trusted);
         let interpreter = win::is_host(process);
+        let names_known = self.trace.is_some() && t - self.trace_since > 600;
         let odd = if !signed {
             Some("")
         } else if interpreter && script.is_some_and(from_odd_place) {
             Some(" It is a script run from a temporary or shared place, or given on the command line.")
+        } else if interpreter && host.is_none() && names_known {
+            Some(" This PC never looked up a name for that address: whatever runs here has it written in.")
         } else {
             None
         };
@@ -508,9 +619,10 @@ impl Monitor {
             return k.owner.clone();
         }
         let running = win::process(pid);
+        let traced = self.trace.as_ref().and_then(|t| t.lives.lock().unwrap().at(pid, at));
         // Clocks of the two sources can differ by one timer step.
         let step = TICKS_PER_SEC / 50;
-        let Some(found) = running.clone().filter(|p| p.created <= at + step) else {
+        let Some(found) = traced.or_else(|| running.clone().filter(|p| p.created <= at + step)) else {
             return Owner { name: "(exited)".into(), ..Owner::default() };
         };
         let still_there = running.as_ref().is_some_and(|p: &Process| p.created == found.created);
@@ -640,6 +752,19 @@ mod tests {
         assert_eq!((then.name.as_str(), then_again.name.as_str()), ("(exited)", "(exited)"));
         assert_eq!(now.name.to_lowercase(), "ping.exe");
         assert!(now.exe.is_some());
+    }
+
+    #[test]
+    fn udp_flows_are_kept_apart_and_end_when_quiet() {
+        let shared = Shared::for_test();
+        let mut m = monitor(&shared);
+        let at = win::ticks_now() - 300 * TICKS_PER_SEC;
+        let remote = IpAddr::from([142, 250, 1, 1]);
+        m.on_event(etw::Event::Udp { pid: 4, local_port: 60_000, remote, remote_port: 443, at });
+        assert_eq!(m.active.values().next().unwrap().view.proto, "udp");
+        assert_eq!(m.active.values().next().unwrap().view.direction, "out");
+        m.poll_connections();
+        assert!(!m.active.keys().any(|k| k.udp));
     }
 
     #[test]

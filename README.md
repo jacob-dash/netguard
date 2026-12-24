@@ -21,8 +21,8 @@ does not remove anything; blocking happens only when you ask for it.
   command-and-control addresses from public blocklists. A new list is also checked
   against open connections and those of the last two days.
   A signed program that polls many addresses is one routine note with the full list
-  in its details. An unsigned program or a script run from a temporary place still
-  gets an alert of its own.
+  in its details. An unsigned program, a script run from a temporary place, or an
+  interpreter contacting an address nobody looked up still gets an alert of its own.
 - **System changes:** new autostart entries (Run keys, Startup folder, Winlogon,
   scheduled tasks, services) and changes to what an existing one runs, Microsoft Defender real-time protection turned off or
   exclusions added, Firewall/UAC off, Remote Desktop on, proxy or hosts-file changes.
@@ -51,7 +51,14 @@ open issues, protection status, live traffic, and repositories with findings.
 Executable paths and process IDs stay inside Netguard. Blocking, trusting, and packet
 capture remain on Netguard's own dashboard, which the panel links to.
 
-## How long connections are kept
+## How connections are followed
+
+By default the connection table is read once a second (`poll_ms`), which misses
+connections shorter than that and all UDP. With `event_tracing = true` and
+Administrator rights, Windows reports each connection as it happens, UDP flows
+included, and the table is only read every 5 seconds as a check. If tracing cannot
+start or stops, Netguard goes back to polling and tries again.
+`netguard trace --seconds 60` shows what tracing costs on a PC without changing anything.
 
 Single connections are kept for `detail_hours` (48). Older ones are folded into daily
 totals per program and address, up to `retention_days`. Space freed this way is reused;
@@ -65,6 +72,7 @@ netguard open [--config <file>]           open the running dashboard as an app w
 netguard check [--config <file>]          validate the config and list its rules
 netguard deps [--config <file>]           scan local project dependencies once and tell new findings
 netguard compact [--config <file>]        fold old connections and shrink the database (stop Netguard first)
+netguard trace [--seconds n] [--out file] measure event tracing (Administrator)
 netguard unblock [--config <file>]        remove every firewall block Netguard created (Administrator)
 netguard https-remove [--config <file>]   undo the local HTTPS setup (Administrator)
 ```

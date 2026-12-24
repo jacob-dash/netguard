@@ -661,6 +661,7 @@ function renderSummary(d) {
     behaviours.length ? chip('ok', 'Behaviour', plural(behaviours.length, 'detector'), 'Watching for ' + behaviours.join(', ')) : chip('off', 'Behaviour', 'off'),
     d.elevated ? chip('ok', 'Administrator', 'yes', 'Block rules can be enforced and Defender exclusions are watched')
       : chip('warn', 'Not administrator', 'limited', 'Block rules cannot be enforced, Defender exclusions are not watched, and some system programs show no file path'),
+    d.elevated && L.tracing === false ? chip('warn', 'Polling', 'limited', 'Windows event tracing could not start, trying again every few minutes. Until then connections shorter than a second and UDP are not seen') : null,
     L.learning ? chip('warn', 'Learning', '2 minutes', 'Programs seen now are recorded as known without new-program alerts') : null,
   ].filter(Boolean));
 }

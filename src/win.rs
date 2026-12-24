@@ -9,7 +9,9 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE};
 use windows_sys::Win32::NetworkManagement::Dns::*;
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
+use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::System::Threading::*;
 
@@ -20,6 +22,21 @@ pub const TICKS_PER_SEC: i64 = 10_000_000;
 pub fn ticks_now() -> Ticks {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     since.as_nanos() as i64 / 100 + 11_644_473_600 * TICKS_PER_SEC
+}
+
+/// Processor time this process has used, in seconds.
+pub fn cpu_seconds() -> f64 {
+    let mut t = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut t;
+    unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) };
+    [t[2], t[3]].iter().map(|f| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / TICKS_PER_SEC as f64).sum()
+}
+
+/// Memory of this process that is in RAM right now, in MB.
+pub fn working_set_mb() -> f64 {
+    let mut m = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) };
+    m.WorkingSetSize as f64 / 1e6
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -345,6 +362,21 @@ pub fn working_dir(pid: u32) -> Option<String> {
         return None;
     }
     Some(String::from_utf16_lossy(&text).trim_end_matches('\\').to_string())
+}
+
+/// `\Device\HarddiskVolume3\` -> `C:\`, for every drive letter, and the network the same way: event tracing gives paths
+/// in the first form.
+pub fn device_paths() -> Vec<(String, String)> {
+    let mut out = vec![(r"\Device\Mup\".to_string(), r"\\".to_string())];
+    for letter in b'A'..=b'Z' {
+        let drive = format!("{}:", letter as char);
+        let mut target = [0u16; 512];
+        if unsafe { QueryDosDeviceW(wide(&drive).as_ptr(), target.as_mut_ptr(), target.len() as u32) } != 0 {
+            let device = unsafe { from_wide(target.as_ptr()) };
+            out.push((format!("{device}\\"), format!("{drive}\\")));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------------------

@@ -4,6 +4,7 @@ mod capture;
 mod config;
 mod decode;
 mod deps;
+mod etw;
 mod history;
 mod host;
 mod intel;
@@ -62,6 +63,8 @@ pub struct Live {
     pub rules: Vec<rules::Rule>,
     pub config_error: Option<String>,
     pub learning: bool,
+    /// Connections are reported by Windows as they happen, rather than found by polling.
+    pub tracing: bool,
     /// Microsoft Defender real-time protection, when its state can be read.
     pub defender: Option<bool>,
     /// Autostart entries, services and system settings under watch.
@@ -85,6 +88,8 @@ USAGE:
                                        tell new ones the same way the running copy does
     netguard compact [--config <file>] fold old connections into daily summaries and shrink the database file
                                        (stop netguard first)
+    netguard trace [--seconds <n>] [--out <file>]  follow connections through event tracing for a while and report
+                                       what it costs (run as Administrator)
     netguard unblock [--config <file>] remove every Windows Firewall block netguard created (run as Administrator)
     netguard https-remove [--config <file>]  undo the https setup: hosts-file line and trusted certificate (run as Administrator)
 
@@ -106,6 +111,7 @@ fn main() {
         Some("keys") => config::load(&cfg_path).or_else(|_| Ok::<_, String>(config::Config::default())).map(|cfg| keys::check_once(&cfg.keys)),
         Some("deps") => config::load(&cfg_path).and_then(|cfg| deps::check_once(&cfg)),
         Some("compact") => compact(cfg_path),
+        Some("trace") => measure_trace(&args[1..]),
         Some("open") => config::load(&cfg_path).map(|cfg| {
             let s = &cfg.settings;
             open_window(&tls::ready_url(&s.hostname, &s.https_listen, &data_dir(&s.database)).unwrap_or_else(|| plain_url(&s.listen)))
@@ -293,6 +299,49 @@ fn compact(cfg_path: PathBuf) -> Result<(), String> {
     drop(db);
     println!("{path}: {before} MB -> {} MB in {} s ({beacons} repeated check-in alerts and {hours} hours of connections folded)", mb(), begun.elapsed().as_secs());
     Ok(())
+}
+
+/// Run the trace on its own and say what it saw and what it cost. Reads nothing but events; changes nothing.
+fn measure_trace(args: &[String]) -> Result<(), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+    let seconds: u64 = value("--seconds").map_or(Ok(60), |s| s.parse()).map_err(|_| "--seconds needs a number")?;
+    let begun = std::time::Instant::now();
+    let cpu = win::cpu_seconds();
+    let trace = etw::start(etw::TRIAL)?;
+    let (mut out, mut accepted, mut closed, mut udp, mut names, mut unknown) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut samples, mut unnamed) = (Vec::new(), std::collections::BTreeMap::<u32, u64>::new());
+    while let Some(left) = std::time::Duration::from_secs(seconds).checked_sub(begun.elapsed()) {
+        let Ok(event) = trace.events.recv_timeout(left) else { break };
+        match &event {
+            etw::Event::Opened { pid, outbound, at, .. } => {
+                *(if *outbound { &mut out } else { &mut accepted }) += 1;
+                let known = trace.lives.lock().unwrap().at(*pid, *at).or_else(|| win::process(*pid).filter(|p| p.created <= *at + win::TICKS_PER_SEC / 50));
+                if known.is_none() && *pid != 4 {
+                    unknown += 1;
+                    *unnamed.entry(*pid).or_default() += 1;
+                }
+            }
+            etw::Event::Closed { .. } => closed += 1,
+            etw::Event::Udp { .. } => udp += 1,
+            etw::Event::Name { .. } => names += 1,
+        }
+        if samples.len() < 40 {
+            samples.push(format!("  {event:?}"));
+        }
+    }
+    let wall = begun.elapsed().as_secs_f64();
+    let used = win::cpu_seconds() - cpu;
+    let report = format!(
+        "event tracing for {wall:.0} s\n  opened out {out}, accepted {accepted}, closed {closed}, UDP flow reports {udp}, names {names}\n  \
+         events delivered by Windows {}, lost by Windows {}, dropped here {}\n  opened by a program that could not be named: {unknown} {unnamed:?}\n  \
+         processor {used:.2} s = {:.2}% of one core, working set {:.1} MB, trace buffers {} KB\nfirst events:\n{}\n",
+        trace.counters.events.load(Relaxed), trace.lost(), trace.counters.dropped.load(Relaxed), used / wall * 100.0, win::working_set_mb(), trace.buffer_kb(), samples.join("\n")
+    );
+    match value("--out") {
+        Some(file) => std::fs::write(file, report).map_err(|e| format!("cannot write {file}: {e}")),
+        None => Ok(print!("{report}")),
+    }
 }
 
 fn unblock(cfg_path: PathBuf) -> Result<(), String> {

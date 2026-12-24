@@ -386,6 +386,7 @@ fn dashboard(shared: &Shared, window: &str) -> Result<String, String> {
         "rx_rate": live.rx_rate,
         "tx_rate": live.tx_rate,
         "learning": live.learning,
+        "tracing": shared.cfg.read().unwrap().settings.event_tracing.then_some(live.tracing),
         "config_error": live.config_error,
     });
 
