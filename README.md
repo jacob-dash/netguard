@@ -22,6 +22,7 @@ does not remove anything; blocking happens only when you ask for it.
 - **System changes:** new autostart entries (Run keys, Startup folder, Winlogon,
   scheduled tasks, services), Microsoft Defender real-time protection turned off or
   exclusions added, Firewall/UAC off, Remote Desktop on, proxy or hosts-file changes.
+  Exclusions inside your own project folders (`own_folders`) are told as *take a look*.
 - **Threat Analysis:** CISA Known Exploited Vulnerabilities and recent GitHub
   security advisories, plus optional dependency findings for your own GitHub
   repositories and for the projects on this PC (told on Discord when new).

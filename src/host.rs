@@ -280,6 +280,21 @@ fn settings() -> Vec<Setting> {
     ]
 }
 
+/// Whether a Defender exclusion names something strictly inside one of the user's own project folders. Only a plain
+/// full path counts: a wildcard, a "..", a bare program name or the folder itself can cover far more than one project.
+fn in_own_folder(excluded: &str, own: &[String]) -> bool {
+    let clean = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let path = clean(excluded);
+    if path.contains(['*', '?', '%']) || path.split('\\').any(|part| part == "..") {
+        return false;
+    }
+    own.iter().any(|folder| {
+        let folder = clean(&crate::keys::expand(folder.trim()).to_string_lossy());
+        // At least a drive and a folder: an entry like "C:\" must not quiet the whole disk.
+        folder.contains(":\\") && path.strip_prefix(&folder).is_some_and(|rest| rest.starts_with('\\'))
+    })
+}
+
 fn host_alert(rule: &str, severity: Severity, subject: String, message: String, dedupe: String) -> Alert {
     Alert { rule: rule.into(), severity, action: "flagged".into(), subject, exe: None, pid: 0, remote_ip: String::new(), remote_port: 0, message, dedupe }
 }
@@ -292,9 +307,9 @@ pub fn start(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         let mut defender_was: Option<bool> = None;
         loop {
-            let (autostart, defender, system) = {
+            let (autostart, defender, system, own_folders) = {
                 let c = shared.cfg.read().unwrap();
-                (c.detect.autostart, c.detect.defender, c.detect.system)
+                (c.detect.autostart, c.detect.defender, c.detect.system, c.detect.own_folders.clone())
             };
             let t = now();
             let known = shared.db.lock().unwrap().load_autostart().unwrap_or_default();
@@ -320,8 +335,13 @@ pub fn start(shared: Arc<Shared>) {
                     let before = known.get(&key);
                     if baselined {
                         let subject = format!("{}: {}", src.label, name);
+                        let (severity, added) = if src.rule == "defender-exclusion-added" && in_own_folder(&name, &own_folders) {
+                            (Severity::Medium, "Microsoft Defender no longer scans this. It is in one of your own project folders, so probably you or a coding agent added it. It stays unscanned until you remove the exclusion")
+                        } else {
+                            (src.severity, src.added)
+                        };
                         match (before, src.changed_rule) {
-                            (None, _) => shared.raise(host_alert(src.rule, src.severity, subject, format!("{}: {}", src.added, short(&value)), key.clone())),
+                            (None, _) => shared.raise(host_alert(src.rule, severity, subject, format!("{added}: {}", short(&value)), key.clone())),
                             (Some(old), Some(rule)) if *old != value => shared.raise(host_alert(
                                 rule,
                                 src.severity,
@@ -392,7 +412,22 @@ pub fn start(shared: Arc<Shared>) {
 
 #[cfg(test)]
 mod tests {
-    use super::per_session_service;
+    use super::{in_own_folder, per_session_service};
+
+    #[test]
+    fn exclusions_in_own_folders() {
+        let own = vec![r"C:\dev\projects".to_string(), r"C:\".to_string(), String::new()];
+        for inside in [r"C:\dev\projects\app\target\release\app.exe", r"c:\DEV\Projects\app\", "C:/dev/projects/app"] {
+            assert!(in_own_folder(inside, &own), "{inside}");
+        }
+        for outside in [
+            r"C:\dev\projects", r"C:\dev\projects\", r"C:\dev\projects-evil\a.exe", r"C:\dev\projects\..\..\Windows\a.exe",
+            r"C:\dev\projects\*", r"C:\Users\Public\a.exe", r"C:\", "app.exe", ".exe", "",
+        ] {
+            assert!(!in_own_folder(outside, &own), "{outside}");
+        }
+        assert!(!in_own_folder(r"C:\dev\projects\app", &[]));
+    }
 
     #[test]
     fn per_session_services() {

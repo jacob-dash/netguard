@@ -55,11 +55,23 @@ pub struct Detect {
     pub autostart: bool,
     pub defender: bool,
     pub system: bool,
+    /// Folders the user develops in. A Defender exclusion inside one is still told, but as medium, not high.
+    /// `%NAME%` is replaced by that environment variable.
+    pub own_folders: Vec<String>,
 }
 
 impl Default for Detect {
     fn default() -> Self {
-        Detect { new_process: true, new_listener: true, unsigned: true, beaconing: true, autostart: true, defender: true, system: true }
+        Detect {
+            new_process: true,
+            new_listener: true,
+            unsigned: true,
+            beaconing: true,
+            autostart: true,
+            defender: true,
+            system: true,
+            own_folders: Vec::new(),
+        }
     }
 }
 

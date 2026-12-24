@@ -21,6 +21,7 @@ beaconing = true      # program reconnects to the same address on a fixed timer 
 autostart = true      # something new was set to run by itself (Run keys, Startup folder, Winlogon, scheduled tasks, services)
 defender = true       # Microsoft Defender real-time protection was switched off, or an exclusion was added
 system = true         # Firewall or UAC switched off, Remote Desktop switched on, proxy or hosts file changed, debugger hijack
+own_folders = []       # folders you develop in, e.g. ['%USERPROFILE%\projects']: a Defender exclusion inside one is a medium alert, not high
 
 [intel]
 # Known command-and-control addresses. Any connection to or from one is a high-severity alert.
