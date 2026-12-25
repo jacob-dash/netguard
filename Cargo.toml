@@ -23,6 +23,13 @@ windows-sys = { version = "0.61", features = [
 sha2 = "0.10"
 hmac = "0.12"
 
+[dev-dependencies]
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+
+# tiny_http 0.12.0 on a current rustls: see vendor/tiny_http/NETGUARD.md
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
+
 [profile.release]
 opt-level = 2
 strip = true

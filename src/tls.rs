@@ -183,4 +183,56 @@ mod tests {
         let (cert, key) = generate("firewall", "127.0.0.3".parse().unwrap()).unwrap();
         assert!(cert.starts_with("-----BEGIN CERTIFICATE-----") && key.contains("PRIVATE KEY"));
     }
+
+    fn serve() -> (std::net::SocketAddr, String) {
+        let (cert, key) = generate("firewall", "127.0.0.1".parse().unwrap()).unwrap();
+        let config = tiny_http::SslConfig { certificate: cert.clone().into_bytes(), private_key: key.into_bytes() };
+        let server = tiny_http::Server::https("127.0.0.1:0", config).unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        std::thread::spawn(move || {
+            for rq in server.incoming_requests() {
+                let _ = rq.respond(tiny_http::Response::from_string("dashboard"));
+            }
+        });
+        (addr, cert)
+    }
+
+    /// The dashboard's own certificate and key work, for a client that trusts that certificate and checks the name.
+    #[test]
+    fn https_answers() {
+        use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+        use std::io::Read;
+        let (addr, cert) = serve();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(cert.as_bytes()).unwrap()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let session = rustls::ClientConnection::new(std::sync::Arc::new(config), ServerName::try_from("firewall").unwrap()).unwrap();
+        let mut stream = rustls::StreamOwned::new(session, std::net::TcpStream::connect(addr).unwrap());
+        stream.sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: firewall\r\nConnection: close\r\n\r\n").unwrap();
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        assert!(String::from_utf8_lossy(&answer).ends_with("dashboard"));
+    }
+
+    /// RUSTSEC-2024-0336: after a goodbye in the middle of the handshake a server thread used a whole core for ever,
+    /// and never noticed that the client had left.
+    #[test]
+    fn a_goodbye_during_the_handshake_does_not_keep_the_server_busy() {
+        use std::io::Read;
+        let (addr, _) = serve();
+        let mut socket = std::net::TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        socket.write_all(&[21, 3, 3, 0, 2, 1, 0]).unwrap(); // a close_notify alert
+        std::thread::sleep(Duration::from_millis(200));
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut rest = Vec::new();
+        if let Err(e) = socket.read_to_end(&mut rest) {
+            assert!(!matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut), "the server never hung up");
+        }
+    }
 }
